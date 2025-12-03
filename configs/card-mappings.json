@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "mappings": [
+    {
+      "uuid": "1234-5678-ABCD-EFGH",
+      "serial": "0x1a2b3c4d",
+      "label": "TrailCam-North",
+      "description": "North field trail camera",
+      "added_date": "2025-11-01T00:00:00Z"
+    },
+    {
+      "uuid": "5678-9012-IJKL-MNOP",
+      "serial": "0x5e6f7g8h",
+      "label": "TrailCam-South",
+      "description": "South field trail camera",
+      "added_date": "2025-11-15T00:00:00Z"
+    }
+  ]
+}

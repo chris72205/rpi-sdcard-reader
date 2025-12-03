@@ -1,0 +1,41 @@
+# SD Card Manager Configuration
+
+app:
+  state_dir: /var/lib/sdcard-manager/state
+  log_level: info
+  log_file: /var/log/sdcard-manager/app.log
+
+storage:
+  ssd_mount: /mnt/ssd
+  nas_mount: /mnt/nas
+  sd_card_base: /media/sdcard
+  min_ssd_space_gb: 20
+
+transfer:
+  buffer_size_mb: 1
+  concurrent_files: 1
+  verify_checksums: true
+  retry_count: 3
+  retry_delay_seconds: 30
+
+network:
+  config_file: /etc/sdcard-manager/network-config.json
+  check_interval_seconds: 5
+  nas_timeout_seconds: 10
+
+display:
+  socket_path: /var/run/epaper-display.sock
+  update_during_copy_seconds: 45
+  update_idle_seconds: 300
+  connection_timeout_seconds: 2
+
+cards:
+  label_file: .card-label.txt
+  mapping_file: /etc/sdcard-manager/card-mappings.json
+  require_label: true
+
+paths:
+  # Use {label} and {date} placeholders
+  ssd_pattern: "{label}/{date}"
+  nas_pattern: "{label}/{date}"
+  date_format: "2006-01-02"

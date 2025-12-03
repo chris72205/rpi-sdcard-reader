@@ -1,0 +1,24 @@
+{
+  "safe_networks": [
+    {
+      "type": "wifi",
+      "ssid": "HomeNetwork-5G",
+      "priority": 1
+    },
+    {
+      "type": "ethernet",
+      "interface": "eth0",
+      "priority": 2
+    }
+  ],
+  "nas": {
+    "hostname": "nas.local",
+    "share": "//nas.local/photos",
+    "mount_point": "/mnt/nas",
+    "credentials_file": "/etc/sdcard-manager/nas-credentials.conf",
+    "verify_commands": [
+      "ping -c 1 nas.local",
+      "test -d /mnt/nas"
+    ]
+  }
+}
