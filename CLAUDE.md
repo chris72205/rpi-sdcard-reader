@@ -1,0 +1,212 @@
+# CLAUDE.md - AI Assistant Context
+
+## Project Overview
+
+**SD Card Manager** - Automated file transfer system for Raspberry Pi 5 trail camera workflow. Transfers files SD→SSD→NAS with power-loss safety and e-Paper status display.
+
+**Use Case**: Field operation visiting 10+ cameras with 2-3 reusable SD cards. Copy to SSD in field, sync to NAS when back at HQ on safe network.
+
+## Tech Stack & Architecture
+
+- **Go 1.21** - Main application (file transfers, orchestration, network detection)
+- **SQLite** - State persistence (cards, transfers, files, events, stats)
+- **Python 3.13** - E-Paper display service only (separate process, Unix socket IPC)
+- **systemd** - Service management
+
+### Key Design Decisions
+
+1. **SQLite over JSON**: Complex state tracking needs relational queries. See `docs/WHY-SQLITE.md`
+2. **Separate Python service**: e-Paper library requires root + SPI access, isolated from main Go app
+3. **Socket IPC**: `/var/lib/sdcard-manager/epaper-display.sock` (NOT `/var/run/` - permission issues)
+4. **ext4 for SSD**: Not exfat (no Unix permissions), not NFS (this is the source)
+5. **Immediate SD deletion**: Delete from SD after SSD copy (not after NAS) - cards reused in field
+
+### Transfer Workflow (CRITICAL)
+
+```
+1. SD → SSD (copy all files with SHA256)
+2. Delete from SD (enable card reuse in field)
+3. Wait for safe network
+4. SSD → NAS (incremental sync)
+5. Complete
+```
+
+**NOT**: SD→SSD→wait→NAS→delete (cards would stay full in field)
+
+## Hardware Specifics
+
+- **Display**: Waveshare 2.7" e-Paper HAT **V2** (264x176) - use `epd2in7_V2` module
+- **SSD**: 1TB ext4, reduce reserved space: `sudo tune2fs -m 1 /dev/sda2`
+- **Pi**: Raspberry Pi 5, SPI enabled for display
+
+## Critical Implementation Details
+
+### File Copying
+- 1MB buffer size for USB3 optimization
+- Streaming SHA256 (no extra read pass)
+- Atomic operations: write to `.tmp` then rename
+- State persisted after each file with fsync
+
+### SD Card Identification
+1. Check for `.card-label.txt` in root (preferred)
+2. Fallback to UUID mapping in `/etc/sdcard-manager/card-mappings.json`
+3. Unknown cards rejected with error
+
+### Network Detection
+- Only sync on specific WiFi SSIDs or ethernet (configured in `network-config.json`)
+- NAS reachability verified (ping + mount check)
+- Blocks NAS sync until safe network confirmed
+
+### Display Updates
+- 45s during transfer (avoid e-Paper burn-in)
+- 5min when idle
+- Shows: time, operation, progress, SSD space, IP, network status
+
+## Common Gotchas & Solutions
+
+### 1. Display Stays Blank
+**Problem**: Service runs, logs show "Rendered:", screen blank
+**Cause**: Using `epd2in7` instead of `epd2in7_V2`
+**Solution**: Update `display_renderer.py:17` to `from waveshare_epd import epd2in7_V2`
+
+### 2. Waveshare Library Installation
+**Problem**: PyPI package is empty stub
+**Solution**: Manual copy from GitHub repo
+```bash
+git clone https://github.com/waveshare/e-Paper
+sudo cp -r e-Paper/RaspberryPi_JetsonNano/python/lib/waveshare_epd /usr/local/lib/python3.13/dist-packages/
+```
+
+### 3. GPIO Permission Errors
+**Problem**: E-Paper service can't access GPIO
+**Solution**: Run as root (systemd User=root, Group=root)
+
+### 4. Socket Permission Denied
+**Problem**: Can't create socket in `/var/run/`
+**Solution**: Use `/var/lib/sdcard-manager/epaper-display.sock` instead
+
+### 5. SSD Permission Errors
+**Problem**: `chown` fails on exfat
+**Solution**: Reformat as ext4, not exfat
+
+### 6. Font Display Issues
+**Problem**: Display shows "Could not load fonts"
+**Solution**: `sudo apt-get install fonts-dejavu fonts-dejavu-core`
+
+## File Structure
+
+```
+cmd/sdcard-manager/main.go          # Entry point, event loop
+internal/
+  config/                            # YAML config loading
+  database/                          # SQLite schema + CRUD
+  state/                             # High-level state management
+  storage/                           # SD card detection, identification
+  transfer/                          # File copy engine, checksums
+  network/                           # Network detection, NAS verification
+  display/                           # Unix socket client
+epaper-service/
+  epaper_server.py                   # Socket server (runs as root)
+  display_renderer.py                # E-Paper rendering (uses epd2in7_V2)
+  button_handler.py                  # Stub for future buttons
+scripts/install.sh                   # Automated installation
+```
+
+## Key Files for Changes
+
+### Adding Transfer Features
+- `internal/transfer/engine.go` - State machine orchestration
+- `internal/transfer/copier.go` - File copying with checksums
+- `internal/state/manager.go` - State persistence API
+
+### Display Changes
+- `epaper-service/display_renderer.py` - Layout and rendering
+- `internal/display/client.go` - Go→Python communication
+
+### Storage/Detection
+- `internal/storage/monitor.go` - USB device polling
+- `internal/storage/identifier.go` - Card label/UUID lookup
+
+### Network
+- `internal/network/detector.go` - Safe network detection
+- Uses `nmcli`, `iwgetid`, `ip` commands
+
+## Database Schema
+
+6 tables: `cards`, `transfers`, `files`, `events`, `stats`, `schema_version`
+
+Key relationships:
+- Card → Transfers (1:many)
+- Transfer → Files (1:many)
+- All entities can have Events
+
+See `internal/database/schema.go` for full DDL.
+
+## Configuration Files
+
+- `/etc/sdcard-manager/config.yaml` - Main config
+- `/etc/sdcard-manager/network-config.json` - Safe networks + NAS
+- `/etc/sdcard-manager/card-mappings.json` - UUID→label mappings
+- `/etc/sdcard-manager/nas-credentials.conf` - CIFS credentials
+
+## Testing & Deployment
+
+### Local Development
+```bash
+make deps      # Install dependencies
+make test      # Run tests
+make build     # Build for current platform
+make build-arm # Cross-compile for ARM64
+```
+
+### Deploy to Pi
+```bash
+rsync -avz --progress . chris@rpi-sdreader.local:/tmp/rpi-sdcard-reader/
+ssh chris@rpi-sdreader.local "cd /tmp/rpi-sdcard-reader && sudo ./scripts/install.sh"
+```
+
+### Verify Deployment
+```bash
+sudo systemctl status epaper-display sdcard-manager
+sudo journalctl -u epaper-display -f
+sudo journalctl -u sdcard-manager -f
+echo '{"type":"status_update","data":{"operation":"Test"}}' | nc -U /var/lib/sdcard-manager/epaper-display.sock
+```
+
+## Important Constraints
+
+1. **Never skip deletion**: Files MUST be deleted from SD after SSD copy (not after NAS)
+2. **Power-loss safety**: State persisted with fsync after every file operation
+3. **No auto-format**: Unknown SD cards rejected, never auto-format or auto-label
+4. **Network isolation**: Never sync to NAS on untrusted networks
+5. **Display refresh limits**: Max every 45s to avoid e-Paper burn-in
+
+## Future Work (Not Yet Implemented)
+
+- Button interface for manual operations
+- Phone WiFi connection for adding new cards
+- Web dashboard for monitoring
+- Email/SMS notifications
+- Battery level monitoring
+- Graceful shutdown via buttons
+
+## Debugging Tips
+
+1. **Check SPI enabled**: `ls /dev/spidev*` should show spidev0.0, spidev0.1
+2. **Test display hardware**: `cd /tmp/e-Paper/.../examples && sudo python3 epd_2in7_V2_test.py`
+3. **Check mounts**: `df -h | grep -E "ssd|nas"`
+4. **View state**: `cat /var/lib/sdcard-manager/state/sdcard-manager.db` (SQLite)
+5. **Network status**: `nmcli -t -f active,ssid dev wifi | grep '^yes'`
+6. **USB speed**: `lsusb -t` should show "5000M" for USB3 devices
+
+## Documentation
+
+See `docs/` directory:
+- `01-architecture/` - System design, data flow, state machine
+- `02-components/` - Go app, Python service, communication
+- `03-operations/` - Transfer workflow, power-loss safety
+- `04-configuration/` - System setup, config reference
+- `05-deployment/` - Troubleshooting (start here for issues!)
+- `06-development/` - Testing, contributing
+
+**Most useful**: `docs/05-deployment/troubleshooting.md` - Real deployment issues + solutions
