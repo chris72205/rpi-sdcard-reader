@@ -6,5 +6,8 @@ waveshare-epd
 # SPI access for Waveshare e-Paper HAT
 spidev==3.6
 
+# GPIO access for button handling
+# Using rpi-lgpio (drop-in replacement for RPi.GPIO that supports all Pi models including Pi 5)
+rpi-lgpio
+
 # Note: Pillow (python3-pil) is installed via apt-get in install script
-# Note: RPi.GPIO not needed - button handler is a stub, waveshare-epd handles GPIO internally

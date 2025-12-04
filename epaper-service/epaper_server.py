@@ -16,10 +16,11 @@ import sys
 import logging
 import time
 import subprocess
+import threading
 from datetime import datetime
 from pathlib import Path
 
-from display_renderer import DisplayRenderer
+from display_renderer import DisplayRenderer, ScreenMode
 from button_handler import ButtonHandler
 
 # Configure logging
@@ -42,6 +43,12 @@ class EPaperServer:
         self.renderer = DisplayRenderer()
         self.button_handler = ButtonHandler()
         self.running = True
+
+        # Screen state management
+        self.screen_lock = threading.Lock()
+        self.current_screen = ScreenMode.HOME
+        self.pending_update = None
+        self.selected_menu_index = 0  # Currently selected menu item in settings
 
         # Current display state
         self.state = {
@@ -138,8 +145,78 @@ class EPaperServer:
         self.state['ssd_space_gb'] = self.get_ssd_space()
         self.state['network_status'] = self.get_network_status()
 
+    def handle_button_press(self, button_name):
+        """Handle button press from button handler
+
+        Args:
+            button_name: Name of the button that was pressed
+        """
+        with self.screen_lock:
+            current_screen = self.current_screen
+
+        # Button 4: Toggle between home and settings
+        if button_name == 'button4':
+            with self.screen_lock:
+                # Toggle screen mode
+                if self.current_screen == ScreenMode.HOME:
+                    self.current_screen = ScreenMode.SETTINGS
+                    self.selected_menu_index = 0  # Reset menu selection
+                    logger.info("Switched to SETTINGS screen")
+                else:
+                    self.current_screen = ScreenMode.HOME
+                    logger.info("Switched to HOME screen")
+
+                    # Returning to home - apply pending update if any
+                    if self.pending_update:
+                        logger.info("Applying buffered update")
+                        # Update state with buffered data
+                        for key, value in self.pending_update.items():
+                            self.state[key] = value
+                        self.pending_update = None
+
+            # Render appropriate screen
+            self.update_system_info()
+            self.renderer.render(self.state, self.current_screen, self.selected_menu_index)
+            logger.info(f"Display updated to {self.current_screen.name} screen")
+
+        # Button 1: Move up (only in settings)
+        elif button_name == 'button1' and current_screen == ScreenMode.SETTINGS:
+            with self.screen_lock:
+                # Move selection up
+                self.selected_menu_index = max(self.selected_menu_index - 1, 0)
+                logger.info(f"Menu up: selected index {self.selected_menu_index}")
+
+            # Re-render settings screen
+            self.update_system_info()
+            self.renderer.render(self.state, self.current_screen, self.selected_menu_index)
+
+        # Button 2: Move down (only in settings)
+        elif button_name == 'button2' and current_screen == ScreenMode.SETTINGS:
+            with self.screen_lock:
+                # Move selection down (max 2 items: index 0-1)
+                self.selected_menu_index = min(self.selected_menu_index + 1, 1)
+                logger.info(f"Menu down: selected index {self.selected_menu_index}")
+
+            # Re-render settings screen
+            self.update_system_info()
+            self.renderer.render(self.state, self.current_screen, self.selected_menu_index)
+
+        # Button 3: Select current item (only in settings)
+        elif button_name == 'button3' and current_screen == ScreenMode.SETTINGS:
+            with self.screen_lock:
+                selected_index = self.selected_menu_index
+
+            logger.info(f"Menu item selected: index {selected_index}")
+            # TODO: Implement actual setting changes here
+            # For now, just log the selection
+
     def should_update_display(self):
         """Check if display should be updated"""
+        # Don't update if on settings screen
+        with self.screen_lock:
+            if self.current_screen == ScreenMode.SETTINGS:
+                return False
+
         now = time.time()
 
         # Always update if actively transferring
@@ -179,9 +256,12 @@ class EPaperServer:
 
             logger.info(f"E-Paper display server listening on {self.socket_path}")
 
+            # Enable button handler with callback
+            self.button_handler.enable(button_callback=self.handle_button_press)
+
             # Initial display render
             self.update_system_info()
-            self.renderer.render(self.state)
+            self.renderer.render(self.state, self.current_screen)
             self.last_update = time.time()
 
             # Main server loop
@@ -197,7 +277,7 @@ class EPaperServer:
                     # Periodic display update
                     if self.should_update_display():
                         self.update_system_info()
-                        self.renderer.render(self.state)
+                        self.renderer.render(self.state, self.current_screen)
                         self.last_update = time.time()
                         logger.debug("Periodic display update")
 
@@ -212,6 +292,7 @@ class EPaperServer:
 
         finally:
             # Cleanup
+            self.button_handler.disable()
             server.close()
             if os.path.exists(self.socket_path):
                 os.remove(self.socket_path)
@@ -246,6 +327,17 @@ class EPaperServer:
             # Update state from message data
             data = msg.get('data', {})
 
+            # Check if we're on settings screen
+            with self.screen_lock:
+                on_settings = self.current_screen == ScreenMode.SETTINGS
+
+            if on_settings:
+                # Buffer the update instead of rendering
+                self.pending_update = data.copy()
+                logger.info(f"Update buffered (on settings screen): {data.get('operation', 'N/A')}")
+                return
+
+            # Update state and render (only if on home screen)
             # Update fields if provided
             if 'time' in data:
                 self.state['time'] = data['time']
@@ -273,7 +365,7 @@ class EPaperServer:
 
             # Update system info and render
             self.update_system_info()
-            self.renderer.render(self.state)
+            self.renderer.render(self.state, self.current_screen)
             self.last_update = time.time()
 
             logger.info(f"Rendered: {self.state['operation']}")

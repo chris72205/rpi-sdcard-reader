@@ -7,9 +7,16 @@ Display resolution: 264x176 pixels (landscape)
 
 import logging
 import sys
+from enum import Enum
 from PIL import Image, ImageDraw, ImageFont
 
 logger = logging.getLogger(__name__)
+
+
+class ScreenMode(Enum):
+    """Screen display modes"""
+    HOME = "home"
+    SETTINGS = "settings"
 
 # Try to import Waveshare library
 WAVESHARE_AVAILABLE = False
@@ -92,26 +99,43 @@ class DisplayRenderer:
             self.font_large = ImageFont.load_default()
             self.font_bold = ImageFont.load_default()
 
-    def render(self, state):
-        """Render state to display"""
+    def render(self, state, screen_mode=ScreenMode.HOME, selected_menu_index=0):
+        """Render state to display
+
+        Args:
+            state: Display state dictionary
+            screen_mode: Which screen to render (HOME or SETTINGS)
+            selected_menu_index: Currently selected menu item index (for settings screen)
+        """
+        logger.info(f"render() called with screen_mode={screen_mode}")
+
+        if screen_mode == ScreenMode.SETTINGS:
+            logger.info("Routing to render_settings()")
+            return self.render_settings(state, selected_menu_index)
+        else:
+            logger.info("Routing to render_home()")
+            return self.render_home(state)
+
+    def render_home(self, state):
+        """Render home screen with status information"""
         # Create image (1-bit color, white background)
         image = Image.new('1', (self.width, self.height), 255)
         draw = ImageDraw.Draw(image)
 
-        # --- Header (time and IP) ---
+        # --- Header (time on left, network + IP on right) ---
         y = 5
         draw.text((5, y), state['time'], font=self.font_medium, fill=0)
 
-        # Right-align IP address
-        ip_text = state['ip_address']
+        # Right-align network status and IP: "Network: Ethernet | 192.168.0.25"
+        network_ip_text = f"Network: {state['network_status']} | {state['ip_address']}"
         try:
             # Get text width for right alignment
-            bbox = draw.textbbox((0, 0), ip_text, font=self.font_small)
+            bbox = draw.textbbox((0, 0), network_ip_text, font=self.font_small)
             text_width = bbox[2] - bbox[0]
             ip_x = self.width - text_width - 5
         except:
-            ip_x = 180
-        draw.text((ip_x, y), ip_text, font=self.font_small, fill=0)
+            ip_x = 100
+        draw.text((ip_x, y), network_ip_text, font=self.font_small, fill=0)
 
         # Divider line
         y = 22
@@ -168,24 +192,147 @@ class DisplayRenderer:
                 bytes_text = f"{self.format_bytes(prog['bytes_copied'])} / {self.format_bytes(prog['bytes_total'])}"
                 draw.text((60, y), bytes_text, font=self.font_small, fill=0)
 
-        # --- SSD space ---
-        y = self.height - 40
+        # --- SSD space above footer ---
+        y = self.height - 50
         ssd_text = f"SSD: {state['ssd_space_gb']:.1f} GB free"
         draw.text((5, y), ssd_text, font=self.font_medium, fill=0)
 
-        # --- Network status ---
-        y += 16
-        network_text = f"Network: {state['network_status']}"
-        draw.text((5, y), network_text, font=self.font_small, fill=0)
-
         # --- Errors (if any) ---
         if state['errors']:
-            y = self.height - 20
+            error_y = y + 14
             error_text = "! ERROR - Check logs"
-            draw.text((5, y), error_text, font=self.font_small, fill=0)
+            draw.text((5, error_y), error_text, font=self.font_small, fill=0)
+
+        # --- Footer: Button actions (each button gets 1/4 of width) ---
+        footer_y = self.height - 28
+        draw.line([(0, footer_y), (self.width, footer_y)], fill=0)
+        footer_y += 4
+
+        # Each button occupies exactly 1/4 of the screen width (66 pixels each)
+        quarter_width = self.width // 4
+        button_actions = [
+            ("", 0 * quarter_width),              # Button 1: hidden (no action)
+            ("", 1 * quarter_width),              # Button 2: hidden (no action)
+            ("", 2 * quarter_width),              # Button 3: hidden (no action)
+            ("4: Settings", 3 * quarter_width)    # Button 4: Settings
+        ]
+
+        for text, x_pos in button_actions:
+            if text:  # Only draw if there's text
+                draw.text((x_pos + 5, footer_y), text, font=self.font_small, fill=0)
 
         # Display the image
         self.display_image(image)
+
+    def render_settings(self, state, selected_menu_index=0):
+        """Render settings screen with menu navigation
+
+        Args:
+            state: Display state dictionary
+            selected_menu_index: Currently selected menu item index
+        """
+        logger.info("=== render_settings() START ===")
+        logger.info(f"Creating settings image: {self.width}x{self.height}")
+        logger.info(f"Selected menu index: {selected_menu_index}")
+
+        # Create image (1-bit color, white background)
+        image = Image.new('1', (self.width, self.height), 255)
+        draw = ImageDraw.Draw(image)
+        logger.info("Image created, drawing settings content...")
+
+        # --- Header (same as home screen - time on left, network + IP on right) ---
+        y = 5
+        logger.info(f"Drawing time: {state['time']}")
+        draw.text((5, y), state['time'], font=self.font_medium, fill=0)
+
+        # Right-align network status and IP
+        network_ip_text = f"Network: {state['network_status']} | {state['ip_address']}"
+        try:
+            bbox = draw.textbbox((0, 0), network_ip_text, font=self.font_small)
+            text_width = bbox[2] - bbox[0]
+            ip_x = self.width - text_width - 5
+        except:
+            ip_x = 100
+        draw.text((ip_x, y), network_ip_text, font=self.font_small, fill=0)
+
+        # Divider line
+        y = 22
+        draw.line([(0, y), (self.width, y)], fill=0)
+
+        # --- Main content: "Settings" heading ---
+        y = 32
+        logger.info("Drawing SETTINGS heading")
+        draw.text((5, y), "SETTINGS", font=self.font_bold, fill=0)
+
+        # --- Settings items with selection indicators ---
+        y += 20
+        logger.info("Drawing settings items...")
+        settings_items = [
+            "Sync: Enabled",
+            "Network: Auto-connect"
+        ]
+
+        for index, item in enumerate(settings_items):
+            # Add selection indicator: (●) for selected, ( ) for unselected
+            indicator = "(●)" if index == selected_menu_index else "( )"
+            menu_text = f"{indicator} {item}"
+            draw.text((10, y), menu_text, font=self.font_small, fill=0)
+            y += 13
+
+        # --- Uptime in bottom right of main content area ---
+        uptime_text = f"Uptime: {self._format_uptime()}"
+        uptime_y = self.height - 35  # Just above the footer
+        try:
+            # Right-align the uptime text
+            bbox = draw.textbbox((0, 0), uptime_text, font=self.font_small)
+            text_width = bbox[2] - bbox[0]
+            uptime_x = self.width - text_width - 5
+        except:
+            uptime_x = self.width - 80
+        draw.text((uptime_x, uptime_y), uptime_text, font=self.font_small, fill=0)
+
+        # --- Footer: Button actions (each button gets 1/4 of width) ---
+        footer_y = self.height - 28
+        draw.line([(0, footer_y), (self.width, footer_y)], fill=0)
+        footer_y += 4
+
+        # Each button occupies exactly 1/4 of the screen width (66 pixels each)
+        quarter_width = self.width // 4
+        button_actions = [
+            ("1: ↑", 0 * quarter_width),          # Button 1: Up
+            ("2: ↓", 1 * quarter_width),          # Button 2: Down
+            ("3: Select", 2 * quarter_width),     # Button 3: Select
+            ("4: Back", 3 * quarter_width)        # Button 4: Back
+        ]
+
+        logger.info(f"Drawing footer with all button actions")
+        for text, x_pos in button_actions:
+            if text:  # Only draw if there's text
+                draw.text((x_pos + 5, footer_y), text, font=self.font_small, fill=0)
+
+        # Display the image
+        logger.info("Calling display_image() for settings screen")
+        self.display_image(image)
+        logger.info("=== render_settings() END ===")
+
+    def _format_uptime(self):
+        """Get system uptime formatted as appropriate for duration"""
+        try:
+            with open('/proc/uptime', 'r') as f:
+                total_seconds = int(float(f.readline().split()[0]))
+
+                hours = total_seconds // 3600
+                minutes = (total_seconds % 3600) // 60
+                seconds = total_seconds % 60
+
+                if hours > 0:
+                    return f"{hours}h {minutes}m {seconds}s"
+                elif minutes > 0:
+                    return f"{minutes}m {seconds}s"
+                else:
+                    return f"{seconds}s"
+        except:
+            return "--"
 
     def display_image(self, image):
         """Send image to e-Paper display"""
