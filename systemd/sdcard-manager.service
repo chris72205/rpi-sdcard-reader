@@ -1,0 +1,28 @@
+[Unit]
+Description=SD Card Manager Service
+Documentation=https://github.com/chris72205/rpi-sdcard-reader
+After=network.target epaper-display.service
+Wants=epaper-display.service
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/rpi-sdcard-reader
+ExecStart=/usr/local/bin/sdcard-manager --config /etc/sdcard-manager/config.yaml
+Restart=always
+RestartSec=5
+
+# Environment
+Environment="PATH=/usr/local/bin:/usr/bin:/bin"
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=sdcard-manager
+
+# Security hardening (optional)
+# NoNewPrivileges=true
+# PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

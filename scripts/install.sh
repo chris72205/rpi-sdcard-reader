@@ -75,14 +75,14 @@ log_info "Creating directory structure..."
 mkdir -p /etc/sdcard-manager
 mkdir -p /var/lib/sdcard-manager/state
 mkdir -p /var/log/sdcard-manager
-mkdir -p /opt/epaper-service
+mkdir -p /opt/rpi-sdcard-reader/epaper-service
 mkdir -p /mnt/ssd
 mkdir -p /mnt/nas
 mkdir -p /media/sdcard
 
 chown -R sdcard:sdcard /var/lib/sdcard-manager
 chown -R sdcard:sdcard /var/log/sdcard-manager
-chown -R sdcard:sdcard /opt/epaper-service
+chown -R root:root /opt/rpi-sdcard-reader
 
 log_success "Directory structure created"
 
@@ -119,13 +119,13 @@ log_success "Go application installed to /usr/local/bin/sdcard-manager"
 log_info "Installing Python e-Paper service..."
 
 # Copy Python files
-cp -r "$PROJECT_ROOT/epaper-service"/* /opt/epaper-service/
-chown -R sdcard:sdcard /opt/epaper-service
-chmod +x /opt/epaper-service/*.py
+cp -r "$PROJECT_ROOT/epaper-service"/* /opt/rpi-sdcard-reader/epaper-service/
+chown -R root:root /opt/rpi-sdcard-reader/epaper-service
+chmod +x /opt/rpi-sdcard-reader/epaper-service/*.py
 
 # Install Python dependencies
 log_info "Installing Python dependencies..."
-pip3 install --break-system-packages -r /opt/epaper-service/requirements.txt
+pip3 install --break-system-packages -r /opt/rpi-sdcard-reader/epaper-service/requirements.txt
 
 # Install Waveshare e-Paper library manually (PyPI package is incomplete)
 log_info "Installing Waveshare e-Paper library..."
@@ -163,57 +163,61 @@ log_success "Configuration files installed"
 # ===== Install Systemd Services =====
 log_info "Installing systemd services..."
 
-# Install e-Paper display service
-cat > /etc/systemd/system/epaper-display.service << 'EOF'
-[Unit]
-Description=E-Paper Display Service
-After=local-fs.target
+# Copy service files from systemd directory
+if [ -f "$PROJECT_ROOT/systemd/epaper-display.service" ]; then
+    cp "$PROJECT_ROOT/systemd/epaper-display.service" /etc/systemd/system/
+    log_success "Installed epaper-display.service"
+else
+    log_error "Could not find systemd/epaper-display.service"
+    exit 1
+fi
 
-[Service]
-Type=simple
-User=root
-Group=root
-ExecStart=/usr/bin/python3 /opt/epaper-service/epaper_server.py
-Restart=always
-RestartSec=5
-StandardOutput=journal
-StandardError=journal
+if [ -f "$PROJECT_ROOT/systemd/sdcard-manager.service" ]; then
+    cp "$PROJECT_ROOT/systemd/sdcard-manager.service" /etc/systemd/system/
+    log_success "Installed sdcard-manager.service"
+else
+    log_error "Could not find systemd/sdcard-manager.service"
+    exit 1
+fi
 
-[Install]
-WantedBy=multi-user.target
-EOF
-
-# Install SD Card Manager service
-cat > /etc/systemd/system/sdcard-manager.service << 'EOF'
-[Unit]
-Description=SD Card Manager
-After=network-online.target epaper-display.service
-Wants=network-online.target
-Requires=epaper-display.service
-
-[Service]
-Type=simple
-User=sdcard
-Group=sdcard
-SupplementaryGroups=plugdev
-ExecStart=/usr/local/bin/sdcard-manager --config /etc/sdcard-manager/config.yaml
-Restart=always
-RestartSec=10
-StandardOutput=journal
-StandardError=journal
-
-# Resource limits
-CPUQuota=50%
-MemoryLimit=512M
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-# Reload systemd
+# Reload systemd to pick up new/changed service files
 systemctl daemon-reload
+log_success "Systemd daemon reloaded"
 
-log_success "Systemd services installed"
+# Enable services to start on boot
+log_info "Enabling services to start on boot..."
+systemctl enable epaper-display
+systemctl enable sdcard-manager
+log_success "Services enabled for boot"
+
+# Stop services if running (for updates)
+log_info "Stopping services if running..."
+systemctl stop sdcard-manager 2>/dev/null || true
+systemctl stop epaper-display 2>/dev/null || true
+log_info "Services stopped"
+
+# Start services
+log_info "Starting services..."
+systemctl start epaper-display
+sleep 2  # Give ePaper service time to create socket
+systemctl start sdcard-manager
+log_success "Services started"
+
+# Check service status
+log_info "Checking service status..."
+if systemctl is-active --quiet epaper-display; then
+    log_success "epaper-display.service is running"
+else
+    log_error "epaper-display.service failed to start"
+    log_info "Check logs: sudo journalctl -u epaper-display -n 50"
+fi
+
+if systemctl is-active --quiet sdcard-manager; then
+    log_success "sdcard-manager.service is running"
+else
+    log_error "sdcard-manager.service failed to start"
+    log_info "Check logs: sudo journalctl -u sdcard-manager -n 50"
+fi
 
 # ===== Enable SPI =====
 log_info "Checking SPI configuration..."
@@ -264,17 +268,19 @@ echo "  2. Edit configuration: /etc/sdcard-manager/config.yaml"
 echo "  3. Configure networks: /etc/sdcard-manager/network-config.json"
 echo "  4. Set up NAS credentials (if using CIFS): /etc/sdcard-manager/nas-credentials.conf"
 echo ""
-log_info "Start services:"
-echo "  sudo systemctl start epaper-display"
-echo "  sudo systemctl start sdcard-manager"
+log_info "Services are now running and enabled to start on boot!"
 echo ""
-log_info "Enable services on boot:"
-echo "  sudo systemctl enable epaper-display"
-echo "  sudo systemctl enable sdcard-manager"
+log_info "View service status:"
+echo "  sudo systemctl status epaper-display"
+echo "  sudo systemctl status sdcard-manager"
 echo ""
 log_info "View logs:"
 echo "  sudo journalctl -u epaper-display -f"
 echo "  sudo journalctl -u sdcard-manager -f"
+echo "  sudo journalctl -u epaper-display -u sdcard-manager -f  # Both together"
+echo ""
+log_info "Restart services (after config changes):"
+echo "  sudo systemctl restart epaper-display sdcard-manager"
 echo ""
 
 if [ $SPI_ENABLED -eq 0 ]; then

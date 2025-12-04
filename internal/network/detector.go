@@ -2,7 +2,6 @@ package network
 
 import (
 	"context"
-	"fmt"
 	"net"
 	"os/exec"
 	"strings"
@@ -99,22 +98,19 @@ func (d *Detector) detectState() NetworkState {
 		NASReachable: false,
 	}
 
-	// Check WiFi first
-	if ssid := d.getWiFiSSID(); ssid != "" {
+	// Check Ethernet first (preferred connection)
+	if d.isEthernetConnected() {
+		state.Connected = true
+		state.Type = "ethernet"
+		state.IsSafe = d.cfg.IsEthernetSafe()
+		state.IPAddress = d.getInterfaceIPAddress("eth0")
+	} else if ssid := d.getWiFiSSID(); ssid != "" {
+		// Check WiFi if Ethernet not connected
 		state.Connected = true
 		state.Type = "wifi"
 		state.SSID = ssid
 		state.IsSafe = d.cfg.IsSafeNetwork(ssid)
-	} else if d.isEthernetConnected() {
-		// Check Ethernet
-		state.Connected = true
-		state.Type = "ethernet"
-		state.IsSafe = d.cfg.IsEthernetSafe()
-	}
-
-	// Get IP address if connected
-	if state.Connected {
-		state.IPAddress = d.getIPAddress()
+		state.IPAddress = d.getInterfaceIPAddress("wlan0")
 	}
 
 	// Check if NAS is reachable (only if on safe network)
@@ -164,6 +160,29 @@ func (d *Detector) isEthernetConnected() bool {
 
 	// Look for "inet " in the output (IPv4 address)
 	return strings.Contains(string(output), "inet ")
+}
+
+// getInterfaceIPAddress returns the IP address for a specific network interface
+func (d *Detector) getInterfaceIPAddress(interfaceName string) string {
+	iface, err := net.InterfaceByName(interfaceName)
+	if err != nil {
+		return ""
+	}
+
+	addrs, err := iface.Addrs()
+	if err != nil {
+		return ""
+	}
+
+	for _, addr := range addrs {
+		if ipnet, ok := addr.(*net.IPNet); ok && !ipnet.IP.IsLoopback() {
+			if ipnet.IP.To4() != nil {
+				return ipnet.IP.String()
+			}
+		}
+	}
+
+	return ""
 }
 
 // getIPAddress returns the primary IP address
@@ -232,7 +251,7 @@ func FormatState(state NetworkState) string {
 
 	switch state.Type {
 	case "wifi":
-		return fmt.Sprintf("WiFi: %s", state.SSID)
+		return state.SSID
 	case "ethernet":
 		return "Ethernet"
 	default:

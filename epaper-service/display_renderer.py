@@ -38,6 +38,10 @@ class DisplayRenderer:
         self.last_full_refresh = None
         self.refresh_count = 0
 
+        # Layout constants
+        self.header_height = 22
+        self.footer_height = 28
+
         # Mock mode directory
         self.mock_output_dir = "/tmp/epaper-display"
 
@@ -98,6 +102,94 @@ class DisplayRenderer:
             self.font_medium = ImageFont.load_default()
             self.font_large = ImageFont.load_default()
             self.font_bold = ImageFont.load_default()
+
+    def render_screen(self, screen, state):
+        """Render any screen with standard layout
+
+        Args:
+            screen: BaseScreen instance to render
+            state: Display state dictionary
+        """
+        logger.info(f"render_screen() called for {screen.__class__.__name__}")
+
+        # Create image (1-bit color, white background)
+        image = Image.new('1', (self.width, self.height), 255)
+        draw = ImageDraw.Draw(image)
+
+        # --- HEADER (standard across all screens) ---
+        self._render_header(draw, state)
+
+        # --- CONTENT (delegated to screen) ---
+        content_y_start = self.header_height + 6
+        content_y_end = self.height - self.footer_height - 10
+
+        try:
+            screen.render_content(draw, state, content_y_start, content_y_end)
+        except Exception as e:
+            logger.error(f"Error rendering content for {screen.__class__.__name__}: {e}", exc_info=True)
+
+        # --- FOOTER (configured by screen) ---
+        try:
+            footer_config = screen.get_footer_config()
+            self._render_footer(draw, footer_config)
+        except Exception as e:
+            logger.error(f"Error rendering footer for {screen.__class__.__name__}: {e}", exc_info=True)
+
+        # Display
+        self.display_image(image)
+        logger.info(f"Display updated for {screen.__class__.__name__}")
+
+    def _render_header(self, draw, state):
+        """Render standard header (time + network)
+
+        Args:
+            draw: PIL ImageDraw object
+            state: Display state dictionary
+        """
+        y = 5
+        draw.text((5, y), state['time'], font=self.font_medium, fill=0)
+
+        # Right-align network status and IP
+        network_ip_text = f"Network: {state['network_status']} | {state['ip_address']}"
+        try:
+            bbox = draw.textbbox((0, 0), network_ip_text, font=self.font_small)
+            text_width = bbox[2] - bbox[0]
+            ip_x = self.width - text_width - 5
+        except:
+            ip_x = 100
+        draw.text((ip_x, y), network_ip_text, font=self.font_small, fill=0)
+
+        # Divider line
+        draw.line([(0, self.header_height), (self.width, self.header_height)], fill=0)
+
+    def _render_footer(self, draw, footer_config):
+        """Render footer buttons based on configuration
+
+        Args:
+            draw: PIL ImageDraw object
+            footer_config: FooterConfig with button actions
+        """
+        footer_y = self.height - self.footer_height
+        draw.line([(0, footer_y), (self.width, footer_y)], fill=0)
+        footer_y += 4
+
+        quarter_width = self.width // 4
+
+        # Render each button if configured
+        buttons = [
+            (footer_config.button1, 0),
+            (footer_config.button2, 1),
+            (footer_config.button3, 2),
+            (footer_config.button4, 3),
+        ]
+
+        for action, index in buttons:
+            if action and action.label:
+                x_pos = index * quarter_width
+                # Only show label if enabled
+                if action.enabled:
+                    label = f"{index+1}: {action.label}"
+                    draw.text((x_pos + 5, footer_y), label, font=self.font_small, fill=0)
 
     def render(self, state, screen_mode=ScreenMode.HOME, selected_menu_index=0):
         """Render state to display

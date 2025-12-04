@@ -1,11 +1,14 @@
 """
 Message Protocol Definitions
 
-Defines the structure of messages sent from Go app to Python service.
+Defines the structure of messages for bi-directional communication
+between Go service and Python display service.
 """
 
 from typing import Optional, Dict, Any
-from dataclasses import dataclass
+from dataclasses import dataclass, asdict
+from enum import Enum
+import json
 
 
 @dataclass
@@ -57,3 +60,91 @@ EXAMPLE_MESSAGE = """
     }
 }
 """
+
+
+# ============================================================================
+# Bi-directional Protocol (Phase 3)
+# ============================================================================
+
+
+class MessageType(Enum):
+    """Message types for bi-directional communication"""
+    STATUS_UPDATE = "status_update"      # Go → Python: Display state update
+    BUTTON_EVENT = "button_event"        # Python → Go: Button pressed
+    COMMAND = "command"                  # Python → Go: Execute command
+    RESPONSE = "response"                # Go → Python: Command response
+    ERROR = "error"                      # Both: Error notification
+
+
+@dataclass
+class BaseMessage:
+    """Base message structure"""
+    type: str
+    timestamp: str
+    message_id: Optional[str] = None  # For request-response matching
+
+    def to_json(self) -> str:
+        """Convert to JSON string"""
+        return json.dumps(asdict(self))
+
+    @classmethod
+    def from_dict(cls, data: dict):
+        """Create from dictionary"""
+        return cls(**data)
+
+
+@dataclass
+class StatusUpdate(BaseMessage):
+    """Go → Python: Update display state"""
+    data: Dict[str, Any] = None
+
+    def __post_init__(self):
+        if self.type != MessageType.STATUS_UPDATE.value:
+            self.type = MessageType.STATUS_UPDATE.value
+
+
+@dataclass
+class ButtonEvent(BaseMessage):
+    """Python → Go: Button was pressed"""
+    button: str = None  # "button1", "button2", etc.
+    screen: str = None  # Current screen name
+    action: str = None  # Action taken (e.g., "navigate", "toggle_setting")
+
+    def __post_init__(self):
+        if self.type != MessageType.BUTTON_EVENT.value:
+            self.type = MessageType.BUTTON_EVENT.value
+
+
+@dataclass
+class Command(BaseMessage):
+    """Python → Go: Execute command"""
+    command: str = None  # e.g., "toggle_sync", "set_interval"
+    params: Dict[str, Any] = None
+
+    def __post_init__(self):
+        if self.type != MessageType.COMMAND.value:
+            self.type = MessageType.COMMAND.value
+        if self.params is None:
+            self.params = {}
+
+
+@dataclass
+class Response(BaseMessage):
+    """Go → Python: Command result"""
+    success: bool = None
+    result: Any = None
+    error: Optional[str] = None
+
+    def __post_init__(self):
+        if self.type != MessageType.RESPONSE.value:
+            self.type = MessageType.RESPONSE.value
+
+
+@dataclass
+class ErrorMessage(BaseMessage):
+    """Error notification"""
+    error: str = None
+
+    def __post_init__(self):
+        if self.type != MessageType.ERROR.value:
+            self.type = MessageType.ERROR.value

@@ -1,0 +1,24 @@
+[Unit]
+Description=E-Paper Display Service
+Documentation=https://github.com/chris72205/rpi-sdcard-reader
+After=network.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/rpi-sdcard-reader/epaper-service
+ExecStart=/usr/bin/python3 /opt/rpi-sdcard-reader/epaper-service/epaper_server.py
+Restart=always
+RestartSec=5
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=epaper-display
+
+# Security hardening (optional)
+# NoNewPrivileges=true
+# PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

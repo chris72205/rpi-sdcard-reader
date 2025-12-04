@@ -17,11 +17,16 @@ import logging
 import time
 import subprocess
 import threading
+import queue
+import uuid
 from datetime import datetime
 from pathlib import Path
+from typing import Optional
 
 from display_renderer import DisplayRenderer, ScreenMode
 from button_handler import ButtonHandler
+from screens import ScreenNavigator, HomeScreen, SettingsScreen
+from protocol import MessageType, ButtonEvent, Command, Response, ErrorMessage
 
 # Configure logging
 logging.basicConfig(
@@ -44,7 +49,7 @@ class EPaperServer:
         self.button_handler = ButtonHandler()
         self.running = True
 
-        # Screen state management
+        # Screen state management (legacy - will be replaced by navigator)
         self.screen_lock = threading.Lock()
         self.current_screen = ScreenMode.HOME
         self.pending_update = None
@@ -57,8 +62,8 @@ class EPaperServer:
             'operation_detail': '',
             'progress': None,
             'ssd_space_gb': 0.0,
-            'ip_address': 'No network',
-            'network_status': 'Disconnected',
+            'ip_address': '...',
+            'network_status': 'Awaiting network info',
             'errors': []
         }
 
@@ -66,84 +71,26 @@ class EPaperServer:
         self.last_update = 0
         self.update_interval = 300  # 5 minutes when idle
 
-    def get_ip_address(self):
-        """Get current IP address"""
-        try:
-            # Try to get WiFi IP first
-            result = subprocess.run(
-                ['hostname', '-I'],
-                capture_output=True,
-                text=True,
-                timeout=2
-            )
-            ips = result.stdout.strip().split()
-            if ips:
-                return ips[0]  # Return first IP
-        except Exception as e:
-            logger.debug(f"Could not get IP address: {e}")
+        # Screen navigation system (new architecture)
+        self.navigator = ScreenNavigator(self.renderer, self)
 
-        return "No network"
+        # Register available screens
+        self.navigator.register_screen('home', HomeScreen)
+        self.navigator.register_screen('settings', SettingsScreen)
 
-    def get_ssd_space(self):
-        """Get available space on SSD in GB"""
-        try:
-            result = subprocess.run(
-                ['df', '-BG', '/mnt/ssd'],
-                capture_output=True,
-                text=True,
-                timeout=2
-            )
-            lines = result.stdout.strip().split('\n')
-            if len(lines) >= 2:
-                fields = lines[1].split()
-                if len(fields) >= 4:
-                    # Available space is 4th field
-                    avail = fields[3].rstrip('G')
-                    return float(avail)
-        except Exception as e:
-            logger.debug(f"Could not get SSD space: {e}")
+        # Outgoing message queue (Python → Go)
+        self.outgoing_queue = queue.Queue()
 
-        return 0.0
+        # Track if we've received initial data from Go service
+        self.has_network_data = False
 
-    def get_network_status(self):
-        """Get network status"""
-        try:
-            # Check WiFi connection
-            result = subprocess.run(
-                ['nmcli', '-t', '-f', 'active,ssid', 'dev', 'wifi'],
-                capture_output=True,
-                text=True,
-                timeout=2
-            )
-
-            lines = result.stdout.strip().split('\n')
-            for line in lines:
-                if line.startswith('yes:'):
-                    ssid = line.split(':', 1)[1]
-                    return f"WiFi: {ssid}"
-
-            # Check ethernet
-            result = subprocess.run(
-                ['nmcli', '-t', '-f', 'STATE', 'general'],
-                capture_output=True,
-                text=True,
-                timeout=2
-            )
-
-            if 'connected' in result.stdout.lower():
-                return "Ethernet"
-
-        except Exception as e:
-            logger.debug(f"Could not get network status: {e}")
-
-        return "Disconnected"
+        logger.info("ScreenNavigator initialized and screens registered")
 
     def update_system_info(self):
-        """Update system info (time, IP, SSD space, etc.)"""
+        """Update system info (time only - network status comes from Go service)"""
         self.state['time'] = datetime.now().strftime('%H:%M:%S')
-        self.state['ip_address'] = self.get_ip_address()
-        self.state['ssd_space_gb'] = self.get_ssd_space()
-        self.state['network_status'] = self.get_network_status()
+        # Note: ip_address, ssd_space_gb, and network_status are updated
+        # by the Go service via status_update messages
 
     def handle_button_press(self, button_name):
         """Handle button press from button handler
@@ -209,6 +156,46 @@ class EPaperServer:
             logger.info(f"Menu item selected: index {selected_index}")
             # TODO: Implement actual setting changes here
             # For now, just log the selection
+
+    def send_button_event(self, button_name: str, screen_name: str, action: str = "button_press"):
+        """Send button event to Go service
+
+        Args:
+            button_name: Name of button pressed (e.g., 'button1')
+            screen_name: Name of current screen class
+            action: Action taken (e.g., 'button_press', 'navigate', 'toggle_setting')
+        """
+        event = ButtonEvent(
+            type=MessageType.BUTTON_EVENT.value,
+            timestamp=datetime.now().isoformat(),
+            button=button_name,
+            screen=screen_name,
+            action=action
+        )
+        self.outgoing_queue.put(event)
+        logger.debug(f"Queued button event: {button_name} on {screen_name} ({action})")
+
+    def send_command(self, command: str, params: dict = None) -> Optional[str]:
+        """Send command to Go service
+
+        Args:
+            command: Command to execute (e.g., 'toggle_sync', 'set_interval')
+            params: Optional command parameters
+
+        Returns:
+            Message ID for tracking response (if needed)
+        """
+        msg_id = str(uuid.uuid4())
+        cmd = Command(
+            type=MessageType.COMMAND.value,
+            timestamp=datetime.now().isoformat(),
+            message_id=msg_id,
+            command=command,
+            params=params or {}
+        )
+        self.outgoing_queue.put(cmd)
+        logger.info(f"Queued command: {command} (id: {msg_id})")
+        return msg_id
 
     def should_update_display(self):
         """Check if display should be updated"""
@@ -299,7 +286,7 @@ class EPaperServer:
             logger.info("Server shut down cleanly")
 
     def handle_connection(self, conn):
-        """Handle incoming connection"""
+        """Handle incoming connection and send any queued messages"""
         try:
             # Read data (max 4KB)
             data = conn.recv(4096)
@@ -309,6 +296,39 @@ class EPaperServer:
             # Parse and handle message
             message = data.decode('utf-8')
             self.handle_message(message)
+
+            # If we don't have network data yet, request a full update
+            if not self.has_network_data:
+                from protocol import Command
+                import uuid
+                request_cmd = Command(
+                    type='command',
+                    timestamp=datetime.now().isoformat(),
+                    message_id=str(uuid.uuid4()),
+                    command='request_full_update',
+                    params={}
+                )
+                # Add to front of queue (high priority)
+                try:
+                    conn.sendall(request_cmd.to_json().encode('utf-8') + b'\n')
+                    logger.info("Requested full update from Go service (no network data yet)")
+                except Exception as e:
+                    logger.error(f"Failed to request full update: {e}")
+
+            # Send any queued outgoing messages on this connection
+            while not self.outgoing_queue.empty():
+                try:
+                    msg = self.outgoing_queue.get_nowait()
+                    msg_json = msg.to_json()
+                    conn.sendall(msg_json.encode('utf-8') + b'\n')
+                    logger.debug(f"Sent queued message: {msg.type}")
+                except queue.Empty:
+                    break
+                except Exception as e:
+                    logger.error(f"Failed to send queued message: {e}")
+                    # Re-queue the message for next connection
+                    self.outgoing_queue.put(msg)
+                    break
 
         except Exception as e:
             logger.error(f"Error handling connection: {e}")
@@ -359,6 +379,7 @@ class EPaperServer:
 
             if 'network_status' in data:
                 self.state['network_status'] = data['network_status']
+                self.has_network_data = True  # Mark that we've received network data
 
             if 'errors' in data:
                 self.state['errors'] = data['errors']
