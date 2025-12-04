@@ -1,0 +1,31 @@
+[Unit]
+Description=Auto-mount SD Card %I
+Documentation=https://github.com/chris72205/rpi-sdcard-reader
+After=local-fs.target
+Conflicts=umount.target
+Before=umount.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+
+# Create mount point directory
+ExecStartPre=/bin/mkdir -p /media/sdcard/%I
+
+# Mount using systemd-mount (auto-detects filesystem type)
+ExecStart=/bin/systemd-mount --no-block --fsck=no \
+  --options=noatime,nofail \
+  UUID=%I /media/sdcard/%I
+
+# Unmount on service stop
+ExecStop=/bin/systemd-umount /media/sdcard/%I
+
+# Clean up empty directory after unmount
+ExecStopPost=/bin/rmdir --ignore-fail-on-non-empty /media/sdcard/%I
+
+# Timeouts
+TimeoutStartSec=10
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,22 @@
+# SD Card Auto-Mount Rules for RPi5 SD Card Manager
+# Mounts any USB storage device partition to /media/sdcard/{UUID}
+#
+# This rule detects when a USB SD card reader is inserted and automatically
+# mounts the card to /media/sdcard/{UUID} where the Go application can detect
+# and process it.
+#
+# Supported filesystems: exfat, vfat (FAT32), ext4
+# Requires: mount helper scripts in /usr/local/bin
+
+# Match USB storage partitions with supported filesystems
+ACTION=="add", SUBSYSTEM=="block", KERNEL=="sd?[0-9]", \
+  ENV{ID_BUS}=="usb", \
+  ENV{DEVTYPE}=="partition", \
+  ENV{ID_FS_UUID}!="", \
+  ENV{ID_FS_TYPE}=="exfat|vfat|ext4", \
+  RUN+="/usr/local/bin/mount-sdcard.sh $env{DEVNAME} $env{ID_FS_UUID} $env{ID_FS_TYPE}"
+
+# Clean up on removal
+ACTION=="remove", SUBSYSTEM=="block", KERNEL=="sd?[0-9]", \
+  ENV{ID_BUS}=="usb", \
+  RUN+="/usr/local/bin/umount-sdcard.sh $env{ID_FS_UUID}"

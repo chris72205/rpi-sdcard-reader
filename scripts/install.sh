@@ -54,7 +54,12 @@ apt-get install -y \
     git \
     rsync \
     cifs-utils \
-    nfs-common
+    nfs-common \
+    udev \
+    util-linux \
+    exfat-fuse \
+    exfatprogs \
+    dosfstools
 
 log_success "System dependencies installed"
 
@@ -183,6 +188,41 @@ fi
 # Reload systemd to pick up new/changed service files
 systemctl daemon-reload
 log_success "Systemd daemon reloaded"
+
+# ===== Install udev Rules for SD Card Auto-Mount =====
+log_info "Installing udev rules for SD card auto-mount..."
+
+# Install mount helper scripts
+if [ -f "$PROJECT_ROOT/scripts/mount-sdcard.sh" ]; then
+    install -m 755 "$PROJECT_ROOT/scripts/mount-sdcard.sh" /usr/local/bin/mount-sdcard.sh
+    log_success "Installed mount-sdcard.sh helper script"
+else
+    log_error "Could not find scripts/mount-sdcard.sh"
+    exit 1
+fi
+
+if [ -f "$PROJECT_ROOT/scripts/umount-sdcard.sh" ]; then
+    install -m 755 "$PROJECT_ROOT/scripts/umount-sdcard.sh" /usr/local/bin/umount-sdcard.sh
+    log_success "Installed umount-sdcard.sh helper script"
+else
+    log_error "Could not find scripts/umount-sdcard.sh"
+    exit 1
+fi
+
+# Copy udev rules
+if [ -f "$PROJECT_ROOT/udev/90-sdcard-automount.rules" ]; then
+    cp "$PROJECT_ROOT/udev/90-sdcard-automount.rules" /etc/udev/rules.d/
+    log_success "Installed udev rules"
+else
+    log_error "Could not find udev/90-sdcard-automount.rules"
+    exit 1
+fi
+
+# Reload udev rules
+log_info "Reloading udev rules..."
+udevadm control --reload-rules
+udevadm trigger --subsystem-match=block
+log_success "udev rules reloaded and triggered"
 
 # Enable services to start on boot
 log_info "Enabling services to start on boot..."
