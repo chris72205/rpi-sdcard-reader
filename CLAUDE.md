@@ -58,9 +58,12 @@
 - Blocks NAS sync until safe network confirmed
 
 ### Display Updates
-- 45s during transfer (avoid e-Paper burn-in)
-- 5min when idle
+- **Time updates**: Every 20 seconds using fast refresh (~1 second)
+- **Full refresh**: Forced every 180 seconds (3 minutes) to prevent burn-in
+- **During transfer**: Every 45 seconds with full refresh
+- **User interactions**: Full refresh on button presses, menu navigation (acceptable)
 - Shows: time, operation, progress, SSD space, IP, network status
+- **Note**: True partial refresh (display_Partial) causes severe display garbling on this hardware
 
 ## Common Gotchas & Solutions
 

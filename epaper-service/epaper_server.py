@@ -69,7 +69,11 @@ class EPaperServer:
 
         # Last update time for periodic refresh
         self.last_update = 0
-        self.update_interval = 300  # 5 minutes when idle
+        self.update_interval = 180  # 3 minutes when idle (was 300)
+
+        # Time-only update tracking
+        self.last_time_update = 0
+        self.time_update_interval = 20  # Update time every 20 seconds (compromise: fast refresh)
 
         # Screen navigation system (new architecture)
         self.navigator = ScreenNavigator(self.renderer, self)
@@ -218,6 +222,20 @@ class EPaperServer:
 
         return False
 
+    def should_update_time_only(self):
+        """Check if we should do a time-only fast refresh (works on all screens)"""
+        now = time.time()
+
+        # Only do time updates when idle (no active transfer)
+        if self.state['progress'] is not None:
+            return False
+
+        # Check if time interval has passed
+        if now - self.last_time_update >= self.time_update_interval:
+            return True
+
+        return False
+
     def run(self):
         """Main server loop"""
         # Remove existing socket if present
@@ -261,12 +279,21 @@ class EPaperServer:
                     except socket.timeout:
                         pass
 
-                    # Periodic display update
-                    if self.should_update_display():
+                    # Check if we should do a time-only fast refresh
+                    if self.should_update_time_only():
+                        # Update time only (no network info update)
+                        self.state['time'] = datetime.now().strftime('%H:%M:%S')
+                        self.renderer.render(self.state, self.current_screen)
+                        self.last_time_update = time.time()
+                        logger.debug("Time-only fast refresh (every 20s)")
+
+                    # Periodic full display update (content changes)
+                    elif self.should_update_display():
                         self.update_system_info()
                         self.renderer.render(self.state, self.current_screen)
                         self.last_update = time.time()
-                        logger.debug("Periodic display update")
+                        self.last_time_update = time.time()
+                        logger.debug("Full content update")
 
                     # Small sleep to prevent CPU spinning
                     time.sleep(0.1)
@@ -388,6 +415,7 @@ class EPaperServer:
             self.update_system_info()
             self.renderer.render(self.state, self.current_screen)
             self.last_update = time.time()
+            self.last_time_update = time.time()  # Reset time update timer
 
             logger.info(f"Rendered: {self.state['operation']}")
 

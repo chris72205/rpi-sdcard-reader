@@ -599,9 +599,39 @@ If display initialization fails:
 
 ### E-Paper Refresh
 
-- E-Paper displays are slow (~2 seconds per refresh)
-- Only update when needed (every 45s during copy, 5min idle)
-- Partial refresh could be used for faster updates (model dependent)
+The display uses a dual-mode refresh strategy:
+
+**Fast Refresh (Time Updates)**:
+- Updates time every 20 seconds when idle (compromise solution)
+- Uses fast refresh mode (`init_Fast()` + `display_Fast()`)
+- Refreshes entire screen with faster waveform
+- ~1 second per update (brief disruption)
+- Renders simplified screen (time, network, operation status only)
+
+**Full Refresh (Content Updates & Burn-in Prevention)**:
+- Updates every 45 seconds during file transfers
+- Forced every 180 seconds (3 minutes) since last full refresh (Waveshare spec)
+- Triggered by content changes (operations, progress, network changes)
+- Triggered by user interactions (button presses, menu navigation)
+- Uses standard refresh mode (`init()` + `display()`)
+- ~2 seconds per update
+- Clears ghosting artifacts completely
+- Renders complete screen with all details
+
+**Timing Logic**:
+- Fast refreshes can continue indefinitely between user interactions
+- 180-second timer ensures burn-in prevention regardless of interaction
+- User-triggered full refreshes reset the 180-second timer
+
+**Why Not Partial Refresh?**:
+- True partial refresh (`display_Partial()`) causes severe display garbling on this hardware
+- Tested extensively but produces corrupted/noisy output
+- Fast refresh is the best compromise: updates more frequently than 3 min full refresh
+
+**Fallback Behavior**:
+- If fast refresh fails, automatically falls back to full refresh
+- If fast mode initialization fails, uses full refresh only
+- No user intervention required
 
 ### Memory Usage
 

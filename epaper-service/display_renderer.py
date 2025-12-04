@@ -7,6 +7,7 @@ Display resolution: 264x176 pixels (landscape)
 
 import logging
 import sys
+import time
 from enum import Enum
 from PIL import Image, ImageDraw, ImageFont
 
@@ -38,6 +39,27 @@ class DisplayRenderer:
         self.last_full_refresh = None
         self.refresh_count = 0
 
+        # Fast refresh tracking
+        self.partial_refresh_count = 0  # For logging only
+        self.last_full_refresh_time = None  # Track time for 180s forced full refresh
+        self.partial_refresh_available = False
+        self.current_mode = 'full'
+        self.last_rendered_state = {}
+
+        # Persistent image buffer for partial refresh
+        self.persistent_image = None
+        self.persistent_draw = None
+
+        # Time region for partial refresh (top-left corner)
+        # Coordinates: (x, y) where time is at (5, 5) with 12pt font
+        # Region needs padding for clean refresh
+        self.TIME_REGION = {
+            'x_start': 0,
+            'y_start': 0,
+            'x_end': 80,
+            'y_end': 22
+        }
+
         # Layout constants
         self.header_height = 22
         self.footer_height = 28
@@ -51,6 +73,20 @@ class DisplayRenderer:
                 self.epd = epd2in7_V2.EPD()
                 self.epd.init()
                 self.epd.Clear()
+
+                # Enable fast refresh mode (full screen but faster than normal)
+                try:
+                    self.epd.init_Fast()
+                    self.partial_refresh_available = True
+                    self.current_mode = 'fast'
+                    logger.info("Fast refresh mode available")
+                    # Switch back to full mode for initial display
+                    self.epd.init()
+                    self.current_mode = 'full'
+                except Exception as e:
+                    logger.warning(f"Fast refresh not available: {e}")
+                    self.partial_refresh_available = False
+
                 logger.info("E-Paper display initialized")
             except Exception as e:
                 logger.error(f"Failed to initialize e-Paper: {e}")
@@ -201,12 +237,17 @@ class DisplayRenderer:
         """
         logger.info(f"render() called with screen_mode={screen_mode}")
 
+        # Add screen mode and menu index to state for change detection
+        state_with_screen = state.copy()
+        state_with_screen['_screen_mode'] = screen_mode
+        state_with_screen['_selected_menu_index'] = selected_menu_index
+
         if screen_mode == ScreenMode.SETTINGS:
             logger.info("Routing to render_settings()")
-            return self.render_settings(state, selected_menu_index)
+            return self.render_settings(state_with_screen, selected_menu_index)
         else:
             logger.info("Routing to render_home()")
-            return self.render_home(state)
+            return self.render_home(state_with_screen)
 
     def render_home(self, state):
         """Render home screen with status information"""
@@ -214,24 +255,8 @@ class DisplayRenderer:
         image = Image.new('1', (self.width, self.height), 255)
         draw = ImageDraw.Draw(image)
 
-        # --- Header (time on left, network + IP on right) ---
-        y = 5
-        draw.text((5, y), state['time'], font=self.font_medium, fill=0)
-
-        # Right-align network status and IP: "Network: Ethernet | 192.168.0.25"
-        network_ip_text = f"Network: {state['network_status']} | {state['ip_address']}"
-        try:
-            # Get text width for right alignment
-            bbox = draw.textbbox((0, 0), network_ip_text, font=self.font_small)
-            text_width = bbox[2] - bbox[0]
-            ip_x = self.width - text_width - 5
-        except:
-            ip_x = 100
-        draw.text((ip_x, y), network_ip_text, font=self.font_small, fill=0)
-
-        # Divider line
-        y = 22
-        draw.line([(0, y), (self.width, y)], fill=0)
+        # --- Header (shared across all screens) ---
+        self._render_header(draw, state)
 
         # --- Operation status ---
         y = 28
@@ -313,8 +338,34 @@ class DisplayRenderer:
             if text:  # Only draw if there's text
                 draw.text((x_pos + 5, footer_y), text, font=self.font_small, fill=0)
 
-        # Display the image
-        self.display_image(image)
+        # Display the image - choose between fast or full refresh
+        content_changed = self.has_state_changed(state, ignore_time=True)
+        time_changed = (not self.last_rendered_state or
+                        state.get('time') != self.last_rendered_state.get('time'))
+
+        # Force full refresh after 180 seconds (Waveshare burn-in prevention spec)
+        time_since_full = time.time() - self.last_full_refresh_time if self.last_full_refresh_time else float('inf')
+        force_full = time_since_full >= 180  # 3 minutes
+
+        # Use fast refresh if only time changed (whole screen but faster)
+        if (not content_changed and time_changed and
+            not force_full and self.partial_refresh_available):
+            logger.debug("Using fast refresh for time update")
+            success = self.display_image_partial(state)
+            if not success:
+                # Fast refresh failed, do full refresh
+                logger.debug("Fast refresh not available, doing full refresh")
+                self.display_image(image)
+        else:
+            if force_full and not content_changed:
+                logger.info(
+                    f"Forcing full refresh after 180s (last full: {time_since_full:.0f}s ago, "
+                    f"{self.partial_refresh_count} fast refreshes since)"
+                )
+            self.display_image(image)
+
+        # Update cached state
+        self.update_last_state(state)
 
     def render_settings(self, state, selected_menu_index=0):
         """Render settings screen with menu navigation
@@ -332,24 +383,8 @@ class DisplayRenderer:
         draw = ImageDraw.Draw(image)
         logger.info("Image created, drawing settings content...")
 
-        # --- Header (same as home screen - time on left, network + IP on right) ---
-        y = 5
-        logger.info(f"Drawing time: {state['time']}")
-        draw.text((5, y), state['time'], font=self.font_medium, fill=0)
-
-        # Right-align network status and IP
-        network_ip_text = f"Network: {state['network_status']} | {state['ip_address']}"
-        try:
-            bbox = draw.textbbox((0, 0), network_ip_text, font=self.font_small)
-            text_width = bbox[2] - bbox[0]
-            ip_x = self.width - text_width - 5
-        except:
-            ip_x = 100
-        draw.text((ip_x, y), network_ip_text, font=self.font_small, fill=0)
-
-        # Divider line
-        y = 22
-        draw.line([(0, y), (self.width, y)], fill=0)
+        # --- Header (shared across all screens) ---
+        self._render_header(draw, state)
 
         # --- Main content: "Settings" heading ---
         y = 32
@@ -373,7 +408,7 @@ class DisplayRenderer:
 
         # --- Uptime in bottom right of main content area ---
         uptime_text = f"Uptime: {self._format_uptime()}"
-        uptime_y = self.height - 35  # Just above the footer
+        uptime_y = self.height - 44  # Just above the footer (need space for text height + margin)
         try:
             # Right-align the uptime text
             bbox = draw.textbbox((0, 0), uptime_text, font=self.font_small)
@@ -402,9 +437,33 @@ class DisplayRenderer:
             if text:  # Only draw if there's text
                 draw.text((x_pos + 5, footer_y), text, font=self.font_small, fill=0)
 
-        # Display the image
-        logger.info("Calling display_image() for settings screen")
-        self.display_image(image)
+        # Display the image - choose between fast or full refresh
+        content_changed = self.has_state_changed(state, ignore_time=True)
+        time_changed = (not self.last_rendered_state or
+                        state.get('time') != self.last_rendered_state.get('time'))
+
+        # Force full refresh after 180 seconds (Waveshare burn-in prevention spec)
+        time_since_full = time.time() - self.last_full_refresh_time if self.last_full_refresh_time else float('inf')
+        force_full = time_since_full >= 180  # 3 minutes
+
+        # Use fast refresh if only time changed (whole screen but faster)
+        if (not content_changed and time_changed and
+            not force_full and self.partial_refresh_available):
+            logger.debug("Settings screen: Using fast refresh for time update")
+            success = self.display_image_partial(state)
+            if not success:
+                logger.debug("Settings screen: Fast refresh failed, using full refresh")
+                self.display_image(image)
+        else:
+            if force_full:
+                logger.info(
+                    f"Settings screen: Forcing full refresh after {time_since_full:.0f}s "
+                    f"(last full: {self.last_full_refresh_time})"
+                )
+            self.display_image(image)
+
+        # Update cached state
+        self.update_last_state(state)
         logger.info("=== render_settings() END ===")
 
     def _format_uptime(self):
@@ -427,13 +486,27 @@ class DisplayRenderer:
             return "--"
 
     def display_image(self, image):
-        """Send image to e-Paper display"""
+        """Send image to e-Paper display (full refresh)"""
         if self.epd:
             try:
+                # Switch to full refresh mode if needed
+                if self.current_mode != 'full':
+                    self.epd.init()
+                    self.current_mode = 'full'
+
                 # Display to actual e-Paper
                 self.epd.display(self.epd.getbuffer(image))
                 self.refresh_count += 1
-                logger.debug(f"Display updated (refresh #{self.refresh_count})")
+
+                # Save copy for partial refresh
+                self.persistent_image = image.copy()
+                self.persistent_draw = ImageDraw.Draw(self.persistent_image)
+
+                # Reset partial refresh counter after full refresh
+                self.partial_refresh_count = 0
+                self.last_full_refresh_time = time.time()
+
+                logger.debug(f"Full refresh (count: {self.refresh_count})")
             except Exception as e:
                 logger.error(f"Failed to update display: {e}")
                 # Fall back to mock mode
@@ -441,6 +514,107 @@ class DisplayRenderer:
         else:
             # Mock mode - save to file
             self._save_mock_image(image)
+
+    def display_image_partial(self, state):
+        """Update display using fast refresh (compromise: whole screen but faster)
+
+        Note: True partial refresh (display_Partial) causes severe garbling on this display.
+        Instead, we use fast refresh which updates the whole screen but is faster than full refresh.
+        Called every 20 seconds for time updates - a compromise between responsiveness and disruption.
+        """
+        if not self.epd or not self.partial_refresh_available:
+            return False
+
+        try:
+            # Switch to fast mode if needed
+            if self.current_mode != 'fast':
+                self.epd.init_Fast()
+                self.current_mode = 'fast'
+
+            # Create a fresh image with current state
+            image = Image.new('1', (self.width, self.height), 255)
+            draw = ImageDraw.Draw(image)
+
+            # Render header (shared across all screens)
+            self._render_header(draw, state)
+
+            # Render content based on screen mode
+            screen_mode = state.get('_screen_mode', ScreenMode.HOME)
+
+            if screen_mode == ScreenMode.SETTINGS:
+                # Render settings content
+                y = 32
+                draw.text((5, y), "SETTINGS", font=self.font_bold, fill=0)
+
+                y += 20
+                settings_items = [
+                    "Sync: Enabled",
+                    "Network: Auto-connect"
+                ]
+                selected_index = state.get('_selected_menu_index', 0)
+
+                for index, item in enumerate(settings_items):
+                    indicator = "(●)" if index == selected_index else "( )"
+                    menu_text = f"{indicator} {item}"
+                    draw.text((10, y), menu_text, font=self.font_small, fill=0)
+                    y += 13
+
+                # Uptime
+                uptime_text = f"Uptime: {self._format_uptime()}"
+                uptime_y = self.height - 44
+                try:
+                    bbox = draw.textbbox((0, 0), uptime_text, font=self.font_small)
+                    text_width = bbox[2] - bbox[0]
+                    uptime_x = self.width - text_width - 5
+                except:
+                    uptime_x = self.width - 80
+                draw.text((uptime_x, uptime_y), uptime_text, font=self.font_small, fill=0)
+
+                # Footer
+                footer_y = self.height - 28
+                draw.line([(0, footer_y), (self.width, footer_y)], fill=0)
+                footer_y += 4
+                quarter_width = self.width // 4
+                button_actions = [
+                    ("1: ↑", 0 * quarter_width),
+                    ("2: ↓", 1 * quarter_width),
+                    ("3: Select", 2 * quarter_width),
+                    ("4: Back", 3 * quarter_width)
+                ]
+                for text, x_pos in button_actions:
+                    if text:
+                        draw.text((x_pos + 5, footer_y), text, font=self.font_small, fill=0)
+            else:
+                # Render home screen content (simplified for fast refresh)
+                y = 28
+                draw.text((5, y), f"Status: {state.get('operation', 'Unknown')}", font=self.font_large, fill=0)
+
+                # SSD space
+                y = self.height - 50
+                ssd_text = f"SSD: {state.get('ssd_space_gb', 0):.1f} GB free"
+                draw.text((5, y), ssd_text, font=self.font_medium, fill=0)
+
+            # Use fast refresh (faster than full, but still whole screen)
+            self.epd.display_Fast(self.epd.getbuffer(image))
+
+            self.partial_refresh_count += 1
+            self.refresh_count += 1
+
+            # Calculate time until next forced full refresh
+            time_since_full = time.time() - self.last_full_refresh_time if self.last_full_refresh_time else 0
+            time_until_full = 180 - time_since_full
+
+            logger.debug(
+                f"Fast refresh #{self.partial_refresh_count} "
+                f"(will force full in {time_until_full:.0f}s)"
+            )
+
+            return True
+
+        except Exception as e:
+            logger.warning(f"Fast refresh failed: {e}, falling back to full")
+            self.partial_refresh_available = False
+            return False
 
     def _save_mock_image(self, image):
         """Save image to file (mock mode)"""
@@ -465,6 +639,26 @@ class DisplayRenderer:
 
         except Exception as e:
             logger.error(f"Failed to save mock image: {e}")
+
+    def has_state_changed(self, new_state, ignore_time=False):
+        """Check if state has changed (optionally ignoring time field)"""
+        if not self.last_rendered_state:
+            return True
+
+        for key in new_state:
+            if ignore_time and key == 'time':
+                continue
+            if key not in self.last_rendered_state:
+                return True
+            if new_state[key] != self.last_rendered_state[key]:
+                return True
+
+        return False
+
+    def update_last_state(self, state):
+        """Update cached state with deep copy"""
+        import copy
+        self.last_rendered_state = copy.deepcopy(state)
 
     def format_bytes(self, bytes_count):
         """Format bytes to human-readable string"""
