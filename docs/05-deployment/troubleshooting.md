@@ -1,5 +1,126 @@
 # Troubleshooting Guide
 
+## Common Deployment Issues
+
+### Display Stays Blank Despite Service Running
+
+**Symptom**: E-Paper display service runs successfully, logs show "Rendered:", but screen remains blank
+
+**Cause**: Using wrong display module (V1 vs V2)
+
+**Solution**:
+```bash
+# Check which display you have (run example from Waveshare repo)
+cd /tmp/e-Paper/RaspberryPi_JetsonNano/python/examples
+
+# Try V1 test
+sudo python3 epd_2in7_test.py
+# If this fails or doesn't update screen, you have V2
+
+# Try V2 test
+sudo python3 epd_2in7_V2_test.py
+# If this works, you have V2
+
+# Update display_renderer.py to use correct module
+# V2: from waveshare_epd import epd2in7_V2
+# V1: from waveshare_epd import epd2in7
+```
+
+### Waveshare Library Installation Fails
+
+**Symptom**: `pip install waveshare-epd` installs empty package, or `setup.py install` fails with Python 3.13 errors
+
+**Solution**:
+```bash
+# Manual installation
+cd /tmp
+git clone https://github.com/waveshare/e-Paper
+cd e-Paper/RaspberryPi_JetsonNano/python
+sudo cp -r lib/waveshare_epd /usr/local/lib/python3.13/dist-packages/
+```
+
+### Socket Permission Denied
+
+**Symptom**: `/var/run/epaper-display.sock: Permission denied`
+
+**Cause**: `/var/run/` requires root access, but service runs as non-root user
+
+**Solution**: Use `/var/lib/sdcard-manager/epaper-display.sock` instead
+```bash
+# Update config.yaml
+display:
+  socket_path: /var/lib/sdcard-manager/epaper-display.sock
+
+# Update epaper_server.py
+socket_path='/var/lib/sdcard-manager/epaper-display.sock'
+```
+
+### E-Paper Service GPIO Permission Errors
+
+**Symptom**: "Failed to initialize e-Paper" or GPIO permission errors
+
+**Solution**: Run e-Paper service as root
+```bash
+# Edit systemd service
+sudo nano /etc/systemd/system/epaper-display.service
+
+# Change:
+User=root
+Group=root
+
+# Reload and restart
+sudo systemctl daemon-reload
+sudo systemctl restart epaper-display
+```
+
+### SSD Permission Errors with exfat
+
+**Symptom**: `chown` fails with "Operation not permitted" on exfat filesystem
+
+**Cause**: exfat doesn't support Unix permissions
+
+**Solution**: Reformat as ext4 or mount with proper uid/gid
+```bash
+# Option 1: Reformat as ext4 (recommended)
+sudo umount /mnt/ssd
+sudo mkfs.ext4 -L "SD-Transfer-SSD" /dev/sda2
+sudo tune2fs -m 1 /dev/sda2  # Reduce reserved space
+
+# Option 2: Mount exfat with uid/gid
+sudo umount /mnt/ssd
+sudo mount -t exfat -o uid=1001,gid=1001,umask=0022 /dev/sda2 /mnt/ssd
+```
+
+### Fonts Not Displaying
+
+**Symptom**: Display initializes but shows "Could not load TrueType fonts"
+
+**Solution**:
+```bash
+sudo apt-get install -y fonts-dejavu fonts-dejavu-core
+sudo systemctl restart epaper-display
+```
+
+### SSD Shows Less Space Than Expected
+
+**Symptom**: 1TB drive shows only 916GB total, 870GB available
+
+**Explanation**: This is normal
+- 931.5GB → 916GB: decimal vs binary units + filesystem overhead
+- 916GB → 870GB: 5% reserved space for root user
+
+**Solution** (optional): Reduce reserved space
+```bash
+# Check current reserved blocks
+sudo tune2fs -l /dev/sda2 | grep -i "reserved block"
+
+# Reduce to 1% (frees ~37GB)
+sudo tune2fs -m 1 /dev/sda2
+
+# Or 0% for maximum space
+sudo tune2fs -m 0 /dev/sda2
+```
+
 ## Service Issues
 
 ### Services Won't Start
@@ -85,10 +206,10 @@ journalctl -u sdcard-manager -n 100
 3. **Display socket issues**
    ```bash
    # Check socket
-   ls -l /var/run/epaper-display.sock
+   ls -l /var/lib/sdcard-manager/epaper-display.sock
 
    # Remove stale socket
-   sudo rm /var/run/epaper-display.sock
+   sudo rm /var/lib/sdcard-manager/epaper-display.sock
 
    # Restart both services
    sudo systemctl restart epaper-display sdcard-manager
@@ -257,10 +378,10 @@ journalctl -u epaper-display -f
 **Check socket connection**:
 ```bash
 # Check socket exists
-ls -l /var/run/epaper-display.sock
+ls -l /var/lib/sdcard-manager/epaper-display.sock
 
 # Test socket manually
-echo '{"type":"status_update","data":{"operation":"Test"}}' | nc -U /var/run/epaper-display.sock
+echo '{"type":"status_update","data":{"operation":"Test"}}' | nc -U /var/lib/sdcard-manager/epaper-display.sock
 ```
 
 **Check hardware**:

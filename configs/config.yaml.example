@@ -24,7 +24,7 @@ network:
   nas_timeout_seconds: 10
 
 display:
-  socket_path: /var/run/epaper-display.sock
+  socket_path: /var/lib/sdcard-manager/epaper-display.sock
   update_during_copy_seconds: 45
   update_idle_seconds: 300
   connection_timeout_seconds: 2

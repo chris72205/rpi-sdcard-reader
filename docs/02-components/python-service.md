@@ -2,7 +2,7 @@
 
 ## Overview
 
-The Python service (`epaper-display`) is responsible solely for controlling the Waveshare 2.7" e-Paper HAT. It runs as a separate systemd service and receives status updates from the Go application via Unix domain socket.
+The Python service (`epaper-display`) is responsible solely for controlling the Waveshare 2.7" e-Paper HAT V2. It runs as a separate systemd service (as root for GPIO access) and receives status updates from the Go application via Unix domain socket.
 
 ## Service Architecture
 
@@ -79,7 +79,7 @@ logger = logging.getLogger(__name__)
 class EPaperServer:
     """Unix socket server for e-Paper display updates"""
 
-    def __init__(self, socket_path='/var/run/epaper-display.sock'):
+    def __init__(self, socket_path='/var/lib/sdcard-manager/epaper-display.sock'):
         self.socket_path = socket_path
         self.renderer = DisplayRenderer()
         self.button_handler = ButtonHandler()
@@ -234,7 +234,7 @@ if __name__ == '__main__':
 """
 E-Paper Display Renderer
 
-Renders status information to Waveshare 2.7" e-Paper HAT.
+Renders status information to Waveshare 2.7" e-Paper HAT V2.
 Display resolution: 264x176 pixels (landscape)
 """
 
@@ -243,9 +243,9 @@ from PIL import Image, ImageDraw, ImageFont
 
 logger = logging.getLogger(__name__)
 
-# Try to import Waveshare library
+# Try to import Waveshare library (V2 module for 2.7" V2 display)
 try:
-    from waveshare_epd import epd2in7
+    from waveshare_epd import epd2in7_V2
     WAVESHARE_AVAILABLE = True
 except ImportError:
     logger.warning("Waveshare library not available, using mock mode")
@@ -263,7 +263,7 @@ class DisplayRenderer:
 
         if WAVESHARE_AVAILABLE:
             try:
-                self.epd = epd2in7.EPD()
+                self.epd = epd2in7_V2.EPD()
                 self.epd.init()
                 self.epd.Clear()
                 logger.info("E-Paper display initialized")

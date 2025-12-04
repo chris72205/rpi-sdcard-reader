@@ -1,11 +1,10 @@
 # Python dependencies for e-Paper display service
 
-# GPIO and SPI access for Waveshare e-Paper HAT
-RPi.GPIO==0.7.1
+# Waveshare e-Paper library (available on PyPI)
+waveshare-epd
+
+# SPI access for Waveshare e-Paper HAT
 spidev==3.6
 
-# Image processing for display rendering
-Pillow==10.1.0
-
-# Note: Waveshare e-Paper library should be vendored or installed separately
-# See: https://github.com/waveshare/e-Paper
+# Note: Pillow (python3-pil) is installed via apt-get in install script
+# Note: RPi.GPIO not needed - button handler is a stub, waveshare-epd handles GPIO internally

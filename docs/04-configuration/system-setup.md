@@ -5,10 +5,10 @@
 ### Required Components
 
 1. **Raspberry Pi 5**
-2. **Waveshare 2.7" e-Paper HAT**
+2. **Waveshare 2.7" e-Paper HAT V2** (264x176 pixels)
 3. **MicroSD card** (16GB+ for OS)
 4. **USB3 SD card reader**
-5. **USB3 External SSD** (for local storage)
+5. **USB3 External SSD** (1TB recommended, will be formatted as ext4)
 6. **External battery pack** (optional, for portable operation)
 7. **Power supply** (5V/3A USB-C for Pi 5)
 
@@ -113,40 +113,52 @@ sudo apt-get install -y \
 
 ### Install Waveshare e-Paper Library
 
+**Note**: The PyPI package is incomplete. Use manual installation:
+
 ```bash
 # Clone Waveshare library
 cd /tmp
 git clone https://github.com/waveshare/e-Paper
 cd e-Paper/RaspberryPi_JetsonNano/python
 
-# Install
-sudo python3 setup.py install
+# Manual installation (setup.py has Python 3.13 compatibility issues)
+sudo cp -r lib/waveshare_epd /usr/local/lib/python3.13/dist-packages/
 
-# Test (optional)
+# Install fonts for display
+sudo apt-get install -y fonts-dejavu fonts-dejavu-core
+
+# Test V2 display (for 2.7" V2 HAT)
 cd examples
-python3 epd_2in7_test.py
+sudo python3 epd_2in7_V2_test.py
 ```
+
+**Important**: Use `epd_2in7_V2_test.py` for V2 displays, not `epd_2in7_test.py`.
 
 ## Storage Setup
 
 ### Format SSD
 
+**Note**: Most SSDs come pre-formatted. Check first before formatting.
+
 ```bash
 # Find SSD device
-lsblk
+lsblk -o NAME,SIZE,TYPE,MOUNTPOINT,FSTYPE,UUID
 
-# Create partition (assuming /dev/sda)
-sudo fdisk /dev/sda
-# Type: n (new partition)
-# Accept defaults
-# Type: w (write)
+# If SSD has existing partitions with exfat/vfat, reformat the main partition
+# Example: /dev/sda2 is the main data partition
 
-# Format as ext4
-sudo mkfs.ext4 /dev/sda1
+# Unmount if already mounted
+sudo umount /mnt/ssd
 
-# Get UUID
-sudo blkid /dev/sda1
-# Note the UUID for fstab
+# Format main partition as ext4 (this will ERASE all data)
+sudo mkfs.ext4 -L "SD-Transfer-SSD" /dev/sda2
+
+# Get UUID for fstab
+sudo blkid /dev/sda2
+# Note the UUID
+
+# Reduce reserved space (default 5% is too much for 1TB)
+sudo tune2fs -m 1 /dev/sda2  # Reduces to 1%, freeing ~37GB
 ```
 
 ### Mount Points
@@ -169,24 +181,28 @@ sudo nano /etc/fstab
 Add:
 
 ```
-# SSD (replace UUID with your SSD's UUID)
-UUID=your-ssd-uuid-here /mnt/ssd ext4 defaults,nofail,noatime 0 2
+# SSD (replace UUID with your SSD's UUID from blkid)
+UUID=your-ssd-uuid-here /mnt/ssd ext4 defaults,nofail 0 2
 
-# NAS (CIFS/SMB)
-//nas.local/photos /mnt/nas cifs credentials=/etc/sdcard-manager/nas-credentials.conf,uid=1000,gid=1000,nofail,_netdev 0 0
+# NAS (CIFS/SMB) - adjust uid/gid to match sdcard user
+//nas.local/photos /mnt/nas cifs credentials=/etc/sdcard-manager/nas-credentials.conf,uid=sdcard,gid=sdcard,nofail,_netdev 0 0
 ```
 
 ### Test Mounts
 
 ```bash
-# Mount SSD
-sudo mount /mnt/ssd
+# Test mount all from fstab
+sudo mount -a
 
-# Check
+# Check SSD mounted
 df -h | grep ssd
 
-# Set ownership
-sudo chown -R pi:pi /mnt/ssd
+# Set ownership to sdcard user (check uid with: id sdcard)
+sudo chown -R sdcard:sdcard /mnt/ssd
+
+# Verify write access
+sudo -u sdcard touch /mnt/ssd/test.txt
+sudo -u sdcard rm /mnt/ssd/test.txt
 ```
 
 ## Network Configuration
