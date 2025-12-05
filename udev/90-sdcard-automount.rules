@@ -16,7 +16,7 @@ ACTION=="add", SUBSYSTEM=="block", KERNEL=="sd?[0-9]", \
   ENV{ID_FS_TYPE}=="exfat|vfat|ext4", \
   RUN+="/usr/local/bin/mount-sdcard.sh $env{DEVNAME} $env{ID_FS_UUID} $env{ID_FS_TYPE}"
 
-# Clean up on removal
+# Clean up on removal - use device name since UUID is not available after removal
 ACTION=="remove", SUBSYSTEM=="block", KERNEL=="sd?[0-9]", \
   ENV{ID_BUS}=="usb", \
-  RUN+="/usr/local/bin/umount-sdcard.sh $env{ID_FS_UUID}"
+  RUN+="/usr/local/bin/umount-sdcard.sh --device $env{DEVNAME}"

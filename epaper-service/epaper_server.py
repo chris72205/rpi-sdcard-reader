@@ -2,13 +2,12 @@
 """
 E-Paper Display Service for SD Card Manager
 
-Receives status updates via Unix domain socket and renders
+Receives status updates via ZeroMQ and renders
 them to the Waveshare 2.7" e-Paper HAT.
 
 Can run standalone and will display default system info.
 """
 
-import socket
 import os
 import json
 import signal
@@ -16,9 +15,8 @@ import sys
 import logging
 import time
 import subprocess
-import threading
-import queue
 import uuid
+import zmq
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -42,19 +40,23 @@ logger = logging.getLogger(__name__)
 
 
 class EPaperServer:
-    """Unix socket server for e-Paper display updates"""
+    """ZeroMQ server for e-Paper display updates"""
 
-    def __init__(self, socket_path='/var/lib/sdcard-manager/epaper-display.sock'):
-        self.socket_path = socket_path
+    def __init__(self):
         self.renderer = DisplayRenderer()
         self.button_handler = ButtonHandler()
         self.running = True
 
-        # Screen state management (legacy - will be replaced by navigator)
-        self.screen_lock = threading.Lock()
-        self.current_screen = ScreenMode.HOME
-        self.pending_update = None
-        self.selected_menu_index = 0  # Currently selected menu item in settings
+        # ZeroMQ setup
+        self.context = zmq.Context()
+
+        # PULL socket for receiving status updates from Go
+        self.pull_socket = self.context.socket(zmq.PULL)
+        self.pull_socket.bind("ipc:///var/lib/sdcard-manager/zmq-display-in")
+
+        # PUSH socket for sending button events to Go
+        self.push_socket = self.context.socket(zmq.PUSH)
+        self.push_socket.bind("ipc:///var/lib/sdcard-manager/zmq-display-out")
 
         # Current display state
         self.state = {
@@ -70,13 +72,20 @@ class EPaperServer:
 
         # Last update time for periodic refresh
         self.last_update = 0
-        self.update_interval = 180  # 3 minutes when idle (was 300)
+        self.update_interval = 180  # 3 minutes when idle
 
         # Time-only update tracking
         self.last_time_update = 0
-        self.time_update_interval = 20  # Update time every 20 seconds (compromise: fast refresh)
+        self.time_update_interval = 20  # Update time every 20 seconds
 
-        # Screen navigation system (new architecture)
+        # Pending update buffer (for when not on home screen)
+        self.pending_update = None
+
+        # Render debouncing for button-triggered updates
+        self.last_render_time = 0
+        self.render_debounce_delay = 0.15  # 150ms debounce for menu navigation
+
+        # Screen navigation system
         self.navigator = ScreenNavigator(self.renderer, self)
 
         # Register available screens
@@ -84,20 +93,15 @@ class EPaperServer:
         self.navigator.register_screen('settings', SettingsScreen)
         self.navigator.register_screen('display_time', DisplayTimeScreen)
 
-        # Start with home screen
+        # Start with home screen (requires pending_update to be defined first)
         self.navigator.push_screen('home')
-
-        # Render debouncing for button-triggered updates
-        self.last_render_time = 0
-        self.render_debounce_delay = 0.15  # 150ms debounce for menu navigation (shorter for better responsiveness)
-
-        # Outgoing message queue (Python → Go)
-        self.outgoing_queue = queue.Queue()
 
         # Track if we've received initial data from Go service
         self.has_network_data = False
 
-        logger.info("ScreenNavigator initialized and screens registered")
+        logger.info("ZeroMQ EPaper server initialized")
+        logger.info(f"Listening on: ipc:///var/lib/sdcard-manager/zmq-display-in")
+        logger.info(f"Sending on: ipc:///var/lib/sdcard-manager/zmq-display-out")
 
     def update_system_info(self):
         """Update system info (time only - network status comes from Go service)"""
@@ -120,7 +124,7 @@ class EPaperServer:
         self.navigator.handle_button_press(button_name)
 
     def send_button_event(self, button_name: str, screen_name: str, action: str = "button_press"):
-        """Send button event to Go service
+        """Send button event to Go service via ZeroMQ
 
         Args:
             button_name: Name of button pressed (e.g., 'button1')
@@ -134,11 +138,13 @@ class EPaperServer:
             screen=screen_name,
             action=action
         )
-        self.outgoing_queue.put(event)
-        logger.debug(f"Queued button event: {button_name} on {screen_name} ({action})")
+        # Send immediately via ZeroMQ PUSH socket (non-blocking)
+        message_json = event.to_json()
+        self.push_socket.send_string(message_json, zmq.DONTWAIT)
+        logger.info(f"Sent button event via ZeroMQ: {button_name} on {screen_name} ({action})")
 
     def send_command(self, command: str, params: dict = None) -> Optional[str]:
-        """Send command to Go service
+        """Send command to Go service via ZeroMQ
 
         Args:
             command: Command to execute (e.g., 'toggle_sync', 'set_interval')
@@ -155,8 +161,10 @@ class EPaperServer:
             command=command,
             params=params or {}
         )
-        self.outgoing_queue.put(cmd)
-        logger.info(f"Queued command: {command} with params: {params} (id: {msg_id})")
+        # Send immediately via ZeroMQ PUSH socket (non-blocking)
+        message_json = cmd.to_json()
+        self.push_socket.send_string(message_json, zmq.DONTWAIT)
+        logger.info(f"Sent command via ZeroMQ: {command} with params: {params} (id: {msg_id})")
         return msg_id
 
     def should_update_display(self):
@@ -200,160 +208,83 @@ class EPaperServer:
         return False
 
     def run(self):
-        """Main server loop"""
-        # Remove existing socket if present
-        if os.path.exists(self.socket_path):
-            os.remove(self.socket_path)
-            logger.info(f"Removed existing socket: {self.socket_path}")
+        """Main server loop with ZeroMQ"""
+        logger.info("E-Paper display server starting with ZeroMQ")
+        logger.info(f"Listening on: ipc:///var/lib/sdcard-manager/zmq-display-in")
+        logger.info(f"Sending on: ipc:///var/lib/sdcard-manager/zmq-display-out")
 
-        # Ensure directory exists
-        socket_dir = os.path.dirname(self.socket_path)
-        os.makedirs(socket_dir, exist_ok=True)
+        # Enable button handler with callback
+        self.button_handler.enable(button_callback=self.handle_button_press)
 
-        # Create Unix domain socket
-        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        # Initial display render
+        self.update_system_info()
+        self.navigator.render_current()
+        self.last_update = time.time()
+
+        # Create poller for non-blocking receive
+        poller = zmq.Poller()
+        poller.register(self.pull_socket, zmq.POLLIN)
 
         try:
-            server.bind(self.socket_path)
-
-            # Set permissions so Go app can connect
-            os.chmod(self.socket_path, 0o666)
-
-            server.listen(5)
-            server.settimeout(1.0)  # Allow checking self.running
-
-            logger.info(f"E-Paper display server listening on {self.socket_path}")
-
-            # Enable button handler with callback
-            self.button_handler.enable(button_callback=self.handle_button_press)
-
-            # Initial display render
-            self.update_system_info()
-            self.navigator.render_current()
-            self.last_update = time.time()
-
-            # Main server loop
             while self.running:
-                try:
-                    # Check for incoming connections
-                    try:
-                        conn, _ = server.accept()
-                        self.handle_connection(conn)
-                    except socket.timeout:
-                        pass
+                # Poll for messages (timeout 50ms for responsiveness)
+                socks = dict(poller.poll(50))
 
-                    # Check if we should do a time-only fast refresh
-                    if self.should_update_time_only():
-                        # Update time only (no network info update)
+                if self.pull_socket in socks:
+                    # Receive message from Go (instant, no blocking!)
+                    message_bytes = self.pull_socket.recv()
+                    message = message_bytes.decode('utf-8')
+                    logger.info(f"Received message from Go: {message[:100]}...")
+                    self.handle_message(message)
+
+                # Check if we should do a time-only fast refresh
+                if self.should_update_time_only():
+                    self.update_system_info()
+                    self.navigator.render_current()
+                    self.last_time_update = time.time()
+                    logger.debug("Time-only fast refresh (every 20s)")
+
+                # Periodic full display update (content changes)
+                elif self.should_update_display():
+                    self.update_system_info()
+                    self.navigator.render_current()
+                    self.last_update = time.time()
+                    self.last_time_update = time.time()
+                    self.last_render_time = time.time()
+                    logger.debug("Full content update")
+
+                # Process pending renders with debounce (menu navigation)
+                if self.navigator.has_pending_render():
+                    time_since_pending = time.time() - self.navigator.pending_render_time
+                    if time_since_pending >= self.render_debounce_delay:
                         self.update_system_info()
                         self.navigator.render_current()
-                        self.last_time_update = time.time()
-                        logger.debug("Time-only fast refresh (every 20s)")
-
-                    # Periodic full display update (content changes)
-                    elif self.should_update_display():
-                        self.update_system_info()
-                        self.navigator.render_current()
-                        self.last_update = time.time()
-                        self.last_time_update = time.time()
                         self.last_render_time = time.time()
-                        logger.debug("Full content update")
+                        logger.debug(f"Debounced render after {time_since_pending:.3f}s delay")
 
-                    # Process pending renders with debounce (menu navigation)
-                    if self.navigator.has_pending_render():
-                        # Check time since pending render was marked (not last render)
-                        time_since_pending = time.time() - self.navigator.pending_render_time
-                        if time_since_pending >= self.render_debounce_delay:
-                            self.update_system_info()
-                            self.navigator.render_current()
-                            self.last_render_time = time.time()
-                            logger.debug(f"Debounced render after {time_since_pending:.3f}s delay")
+                # Check if display is stale (events occurred after last render)
+                elif self.navigator.epoch_tracker.is_stale() and not self.navigator.epoch_tracker.is_rendering():
+                    time_since_last_render = time.time() - self.last_render_time
+                    if time_since_last_render >= 0.5:  # Minimum 500ms between renders
+                        logger.info("Display stale, triggering sync render")
+                        self.navigator.pending_render = False
+                        self.update_system_info()
+                        self.navigator.render_current()
+                        self.last_render_time = time.time()
 
-                    # Check if display is stale (events occurred after last render)
-                    elif self.navigator.epoch_tracker.is_stale() and not self.navigator.epoch_tracker.is_rendering():
-                        # Add minimum render interval to prevent render storm
-                        time_since_last_render = time.time() - self.last_render_time
-                        if time_since_last_render >= 0.5:  # Minimum 500ms between renders
-                            logger.info("Display stale, triggering sync render")
-                            self.navigator.pending_render = False  # Clear pending flag
-                            self.update_system_info()
-                            self.navigator.render_current()
-                            self.last_render_time = time.time()
-
-                    # Small sleep to prevent CPU spinning
-                    time.sleep(0.1)
-
-                except KeyboardInterrupt:
-                    logger.info("Received keyboard interrupt")
-                    break
-                except Exception as e:
-                    logger.error(f"Error in main loop: {e}", exc_info=True)
-
+        except KeyboardInterrupt:
+            logger.info("Received keyboard interrupt")
         finally:
-            # Cleanup
-            self.button_handler.disable()
-            server.close()
-            if os.path.exists(self.socket_path):
-                os.remove(self.socket_path)
-            logger.info("Server shut down cleanly")
+            self.cleanup()
 
-    def handle_connection(self, conn):
-        """Handle incoming connection and send any queued messages"""
-        try:
-            # Read data (max 4KB)
-            data = conn.recv(4096)
-            if not data:
-                return
-
-            # Parse and handle message
-            message = data.decode('utf-8')
-            self.handle_message(message)
-
-            # If we don't have network data yet, request a full update
-            if not self.has_network_data:
-                from protocol import Command
-                import uuid
-                request_cmd = Command(
-                    type='command',
-                    timestamp=datetime.now().isoformat(),
-                    message_id=str(uuid.uuid4()),
-                    command='request_full_update',
-                    params={}
-                )
-                # Add to front of queue (high priority)
-                try:
-                    conn.sendall(request_cmd.to_json().encode('utf-8') + b'\n')
-                    logger.info("Requested full update from Go service (no network data yet)")
-                except Exception as e:
-                    logger.error(f"Failed to request full update: {e}")
-
-            # Send any queued outgoing messages on this connection
-            queue_size = self.outgoing_queue.qsize()
-            if queue_size > 0:
-                logger.info(f"Processing {queue_size} queued messages")
-
-            while not self.outgoing_queue.empty():
-                try:
-                    msg = self.outgoing_queue.get_nowait()
-                    msg_json = msg.to_json()
-                    logger.info(f"Sending message: type={msg.type}, has_command={hasattr(msg, 'command')}")
-                    conn.sendall(msg_json.encode('utf-8') + b'\n')
-                    if hasattr(msg, 'command'):
-                        logger.info(f"✓ Sent command via socket: {msg.command}")
-                    else:
-                        logger.info(f"✓ Sent message: {msg.type}")
-                except queue.Empty:
-                    break
-                except Exception as e:
-                    logger.error(f"Failed to send queued message: {e}")
-                    # Re-queue the message for next connection
-                    self.outgoing_queue.put(msg)
-                    break
-
-        except Exception as e:
-            logger.error(f"Error handling connection: {e}")
-        finally:
-            conn.close()
+    def cleanup(self):
+        """Clean up ZeroMQ resources"""
+        logger.info("Cleaning up ZeroMQ resources")
+        self.button_handler.disable()
+        self.pull_socket.close()
+        self.push_socket.close()
+        self.context.term()
+        logger.info("Server shut down cleanly")
 
     def handle_message(self, message):
         """Parse and process incoming message"""

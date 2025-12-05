@@ -12,8 +12,8 @@ ExecStart=/usr/local/bin/sdcard-manager --config /etc/sdcard-manager/config.yaml
 Restart=always
 RestartSec=5
 
-# Environment
-Environment="PATH=/usr/local/bin:/usr/bin:/bin"
+# Environment - include /sbin and /usr/sbin for blkid, findmnt, etc.
+Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 # Logging
 StandardOutput=journal

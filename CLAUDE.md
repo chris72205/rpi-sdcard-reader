@@ -10,14 +10,15 @@
 
 - **Go 1.21** - Main application (file transfers, orchestration, network detection)
 - **SQLite** - State persistence (cards, transfers, files, events, stats)
-- **Python 3.13** - E-Paper display service only (separate process, Unix socket IPC)
+- **Python 3.13** - E-Paper display service only (separate process, ZeroMQ IPC)
+- **ZeroMQ** - Non-blocking message passing between Go and Python (<1ms latency)
 - **systemd** - Service management
 
 ### Key Design Decisions
 
 1. **SQLite over JSON**: Complex state tracking needs relational queries. See `docs/WHY-SQLITE.md`
 2. **Separate Python service**: e-Paper library requires root + SPI access, isolated from main Go app
-3. **Socket IPC**: `/var/lib/sdcard-manager/epaper-display.sock` (NOT `/var/run/` - permission issues)
+3. **ZeroMQ IPC**: Non-blocking PUSH/PULL sockets for instant display updates (`ipc:///var/lib/sdcard-manager/zmq-display-*`)
 4. **ext4 for SSD**: Not exfat (no Unix permissions), not NFS (this is the source)
 5. **Immediate SD deletion**: Delete from SD after SSD copy (not after NAS) - cards reused in field
 
@@ -84,9 +85,10 @@ sudo cp -r e-Paper/RaspberryPi_JetsonNano/python/lib/waveshare_epd /usr/local/li
 **Problem**: E-Paper service can't access GPIO
 **Solution**: Run as root (systemd User=root, Group=root)
 
-### 4. Socket Permission Denied
-**Problem**: Can't create socket in `/var/run/`
-**Solution**: Use `/var/lib/sdcard-manager/epaper-display.sock` instead
+### 4. ZeroMQ Binding Errors
+**Problem**: "Failed to bind socket" - Python service won't start
+**Cause**: Previous instance didn't clean up properly
+**Solution**: Wait 5 seconds between stop/start, or use `systemctl restart` instead of separate stop/start
 
 ### 5. SSD Permission Errors
 **Problem**: `chown` fails on exfat
@@ -107,11 +109,11 @@ internal/
   storage/                           # SD card detection, identification
   transfer/                          # File copy engine, checksums
   network/                           # Network detection, NAS verification
-  display/                           # Unix socket client
+  display/                           # ZeroMQ client (PUSH/PULL)
 epaper-service/
-  epaper_server.py                   # Socket server (runs as root)
+  epaper_server.py                   # ZeroMQ server (runs as root)
   display_renderer.py                # E-Paper rendering (uses epd2in7_V2)
-  button_handler.py                  # Stub for future buttons
+  button_handler.py                  # Button event handling
 scripts/install.sh                   # Automated installation
 ```
 
@@ -173,7 +175,10 @@ ssh chris@rpi-sdreader.local "cd /tmp/rpi-sdcard-reader && sudo ./scripts/instal
 sudo systemctl status epaper-display sdcard-manager
 sudo journalctl -u epaper-display -f
 sudo journalctl -u sdcard-manager -f
-echo '{"type":"status_update","data":{"operation":"Test"}}' | nc -U /var/lib/sdcard-manager/epaper-display.sock
+
+# Test display updates by inserting an SD card and checking logs for instant delivery:
+# [Go]    19:08:38.430 - Display update sent via ZeroMQ (elapsed: 0.5ms)
+# [Python] 19:08:38.431 - Received message from Go
 ```
 
 ## Important Constraints

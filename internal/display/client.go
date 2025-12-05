@@ -4,31 +4,67 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net"
 	"time"
 
 	"github.com/chris72205/rpi-sdcard-reader/internal/network"
 	"github.com/chris72205/rpi-sdcard-reader/internal/state"
 	"github.com/chris72205/rpi-sdcard-reader/internal/storage"
+	zmq "github.com/pebbe/zmq4"
 	"go.uber.org/zap"
 )
 
 // Client handles communication with the e-Paper display service
 type Client struct {
-	socketPath         string
+	pushSocket         *zmq.Socket   // For sending status updates to Python
+	pullSocket         *zmq.Socket   // For receiving button events from Python
 	logger             *zap.Logger
 	ssdPath            string
 	buttonEventHandler ButtonEventHandler
 	commandHandler     CommandHandler
+	updateTrigger      chan struct{} // Channel to trigger immediate display updates
 }
 
-// NewClient creates a new display client
-func NewClient(socketPath, ssdPath string, logger *zap.Logger) *Client {
-	return &Client{
-		socketPath: socketPath,
-		logger:     logger,
-		ssdPath:    ssdPath,
+// NewClient creates a new display client with ZeroMQ sockets
+func NewClient(ssdPath string, logger *zap.Logger) (*Client, error) {
+	// Create PUSH socket for sending status updates to Python
+	pushSocket, err := zmq.NewSocket(zmq.PUSH)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create push socket: %w", err)
 	}
+
+	// Connect to Python's PULL socket
+	err = pushSocket.Connect("ipc:///var/lib/sdcard-manager/zmq-display-in")
+	if err != nil {
+		pushSocket.Close()
+		return nil, fmt.Errorf("failed to connect push socket: %w", err)
+	}
+
+	// Create PULL socket for receiving button events from Python
+	pullSocket, err := zmq.NewSocket(zmq.PULL)
+	if err != nil {
+		pushSocket.Close()
+		return nil, fmt.Errorf("failed to create pull socket: %w", err)
+	}
+
+	// Connect to Python's PUSH socket
+	err = pullSocket.Connect("ipc:///var/lib/sdcard-manager/zmq-display-out")
+	if err != nil {
+		pushSocket.Close()
+		pullSocket.Close()
+		return nil, fmt.Errorf("failed to connect pull socket: %w", err)
+	}
+
+	logger.Info("Display client initialized with ZeroMQ",
+		zap.String("push_to", "ipc:///var/lib/sdcard-manager/zmq-display-in"),
+		zap.String("pull_from", "ipc:///var/lib/sdcard-manager/zmq-display-out"))
+
+	return &Client{
+		pushSocket:    pushSocket,
+		pullSocket:    pullSocket,
+		logger:        logger,
+		ssdPath:       ssdPath,
+		updateTrigger: make(chan struct{}, 10), // Buffered channel for non-blocking triggers
+	}, nil
 }
 
 // SetHandlers configures the button event and command handlers
@@ -36,6 +72,17 @@ func (c *Client) SetHandlers(buttonHandler ButtonEventHandler, cmdHandler Comman
 	c.buttonEventHandler = buttonHandler
 	c.commandHandler = cmdHandler
 	c.logger.Info("Display client handlers configured")
+}
+
+// TriggerUpdate triggers an immediate display update (non-blocking)
+func (c *Client) TriggerUpdate() {
+	select {
+	case c.updateTrigger <- struct{}{}:
+		c.logger.Info("Display update triggered")
+	default:
+		// Channel full, update will happen soon anyway
+		c.logger.Warn("Display update trigger skipped (channel full)")
+	}
 }
 
 // DisplayMessage represents a message sent to the display service
@@ -156,58 +203,101 @@ func (c *Client) SendUpdate(operation, detail string, progress *state.TransferPr
 	return c.sendMessage(msg)
 }
 
-// sendMessage sends a message to the Unix socket and receives any queued messages
+// sendMessage sends a message via ZeroMQ (non-blocking, fire-and-forget)
 func (c *Client) sendMessage(msg DisplayMessage) error {
+	startTime := time.Now()
+
 	// Marshal to JSON
 	data, err := json.Marshal(msg)
 	if err != nil {
 		return fmt.Errorf("failed to marshal message: %w", err)
 	}
 
-	// Connect to Unix socket
-	conn, err := net.DialTimeout("unix", c.socketPath, 2*time.Second)
+	// Send non-blocking via PUSH socket
+	// DONTWAIT flag ensures this never blocks - message is queued or dropped
+	_, err = c.pushSocket.SendBytes(data, zmq.DONTWAIT)
 	if err != nil {
-		return fmt.Errorf("failed to connect to display socket: %w", err)
-	}
-	defer conn.Close()
-
-	// Set write deadline
-	conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
-
-	// Send data
-	_, err = conn.Write(data)
-	if err != nil {
-		return fmt.Errorf("failed to write to socket: %w", err)
+		c.logger.Warn("Failed to send display update",
+			zap.Error(err),
+			zap.Duration("elapsed", time.Since(startTime)))
+		return fmt.Errorf("failed to send to display: %w", err)
 	}
 
-	c.logger.Debug("Display update sent",
-		zap.String("operation", msg.Data["operation"].(string)))
+	c.logger.Debug("Display update sent via ZeroMQ",
+		zap.Duration("elapsed", time.Since(startTime)))
 
-	// Receive any queued messages from Python service
-	// Set read deadline for receiving responses (longer timeout for queued messages)
-	conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	return nil
+}
 
-	// Read messages until connection closes or timeout
-	decoder := json.NewDecoder(conn)
-	for {
-		var baseMsg map[string]interface{}
-		err := decoder.Decode(&baseMsg)
-		if err != nil {
-			// EOF or timeout is expected - no more messages
-			break
+// StartButtonListener starts a goroutine that listens for button events from Python
+func (c *Client) StartButtonListener(ctx context.Context) {
+	c.logger.Info("Starting button event listener goroutine")
+
+	go func() {
+		// Set receive timeout to allow checking context cancellation
+		c.pullSocket.SetRcvtimeo(100 * time.Millisecond)
+
+		for {
+			select {
+			case <-ctx.Done():
+				c.logger.Info("Button listener stopped")
+				return
+			default:
+				// Try to receive a message (non-blocking with timeout)
+				data, err := c.pullSocket.RecvBytes(0)
+				if err != nil {
+					// Timeout or error - just continue
+					// This is expected behavior when no messages are available
+					continue
+				}
+
+				// Parse and handle the message
+				var baseMsg map[string]interface{}
+				if err := json.Unmarshal(data, &baseMsg); err != nil {
+					c.logger.Error("Failed to unmarshal message from display",
+						zap.Error(err))
+					continue
+				}
+
+				c.handleIncomingMessage(baseMsg)
+			}
 		}
+	}()
+}
 
-		// Handle message based on type
-		if msgType, ok := baseMsg["type"].(string); ok {
-			c.handleIncomingMessage(msgType, baseMsg)
+// Close cleans up ZeroMQ sockets
+func (c *Client) Close() error {
+	c.logger.Info("Closing display client sockets")
+
+	var errs []error
+
+	if c.pushSocket != nil {
+		if err := c.pushSocket.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("failed to close push socket: %w", err))
 		}
+	}
+
+	if c.pullSocket != nil {
+		if err := c.pullSocket.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("failed to close pull socket: %w", err))
+		}
+	}
+
+	if len(errs) > 0 {
+		return fmt.Errorf("errors closing sockets: %v", errs)
 	}
 
 	return nil
 }
 
 // handleIncomingMessage processes messages received from the display service
-func (c *Client) handleIncomingMessage(msgType string, data map[string]interface{}) {
+func (c *Client) handleIncomingMessage(data map[string]interface{}) {
+	msgType, ok := data["type"].(string)
+	if !ok {
+		c.logger.Warn("Received message without type field")
+		return
+	}
+
 	switch msgType {
 	case MessageTypeButtonEvent:
 		c.handleButtonEvent(data)
@@ -313,8 +403,15 @@ func (c *Client) UpdateLoop(
 			c.logger.Info("Display update loop stopped")
 			return
 
+		case <-c.updateTrigger:
+			// Immediate update triggered by an event
+			operation := getOperation()
+			c.logger.Info("Processing triggered display update", zap.String("operation", operation))
+			c.sendUpdateSafe(operation, getDetail(), getProgress(), getNetworkState(), getSettings())
+			lastUpdate = time.Now()
+
 		case <-ticker.C:
-			// Check if it's time for an update
+			// Check if it's time for a periodic update
 			interval := getUpdateInterval()
 			if time.Since(lastUpdate) >= interval {
 				c.sendUpdateSafe(getOperation(), getDetail(), getProgress(), getNetworkState(), getSettings())

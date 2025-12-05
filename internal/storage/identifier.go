@@ -92,8 +92,8 @@ func readLabelFile(path string) (string, error) {
 
 // getBlockDeviceUUID gets the UUID of a block device by mount point
 func getBlockDeviceUUID(mountPoint string) (string, error) {
-	// Use findmnt to get the source device
-	cmd := exec.Command("findmnt", "-n", "-o", "SOURCE", mountPoint)
+	// Use findmnt to get the source device (use absolute path for systemd compatibility)
+	cmd := exec.Command("/usr/bin/findmnt", "-n", "-o", "SOURCE", mountPoint)
 	output, err := cmd.Output()
 	if err != nil {
 		return "", fmt.Errorf("failed to find device: %w", err)
@@ -104,8 +104,21 @@ func getBlockDeviceUUID(mountPoint string) (string, error) {
 		return "", fmt.Errorf("no device found for mount point: %s", mountPoint)
 	}
 
+	// Find blkid - try common paths (systemd services have restricted PATH)
+	blkidPaths := []string{"/usr/sbin/blkid", "/sbin/blkid"}
+	var blkidPath string
+	for _, path := range blkidPaths {
+		if _, err := os.Stat(path); err == nil {
+			blkidPath = path
+			break
+		}
+	}
+	if blkidPath == "" {
+		return "", fmt.Errorf("blkid not found in /usr/sbin or /sbin")
+	}
+
 	// Use blkid to get UUID
-	cmd = exec.Command("blkid", "-s", "UUID", "-o", "value", device)
+	cmd = exec.Command(blkidPath, "-s", "UUID", "-o", "value", device)
 	output, err = cmd.Output()
 	if err != nil {
 		return "", fmt.Errorf("failed to get UUID for device %s: %w", device, err)

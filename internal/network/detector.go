@@ -5,6 +5,7 @@ import (
 	"net"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/chris72205/rpi-sdcard-reader/internal/config"
@@ -23,10 +24,13 @@ type NetworkState struct {
 
 // Detector monitors network connectivity and safety
 type Detector struct {
-	cfg        *config.NetworkConfigFile
-	logger     *zap.Logger
-	stateChan  chan NetworkState
-	lastState  NetworkState
+	cfg          *config.NetworkConfigFile
+	logger       *zap.Logger
+	stateChan    chan NetworkState
+	lastState    NetworkState
+	stateMu      sync.RWMutex // Protects lastState
+	nasReachable bool
+	nasCheckMu   sync.RWMutex // Protects nasReachable
 }
 
 // NewDetector creates a new network detector
@@ -47,6 +51,9 @@ func (d *Detector) StateChannel() <-chan NetworkState {
 func (d *Detector) Watch(ctx context.Context, checkInterval time.Duration) error {
 	d.logger.Info("Starting network detector", zap.Duration("interval", checkInterval))
 
+	// Start NAS watcher goroutine (runs independently)
+	go d.watchNAS(ctx)
+
 	ticker := time.NewTicker(checkInterval)
 	defer ticker.Stop()
 
@@ -66,6 +73,51 @@ func (d *Detector) Watch(ctx context.Context, checkInterval time.Duration) error
 	}
 }
 
+// watchNAS continuously checks NAS reachability in the background
+func (d *Detector) watchNAS(ctx context.Context) {
+	d.logger.Info("Starting NAS watcher goroutine")
+
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+
+	// Check immediately on start
+	d.checkNAS()
+
+	for {
+		select {
+		case <-ctx.Done():
+			d.logger.Info("NAS watcher stopped")
+			return
+
+		case <-ticker.C:
+			d.checkNAS()
+		}
+	}
+}
+
+// checkNAS checks if NAS is reachable and updates cached state
+func (d *Detector) checkNAS() {
+	reachable := d.isNASReachable()
+
+	d.nasCheckMu.Lock()
+	changed := d.nasReachable != reachable
+	d.nasReachable = reachable
+	d.nasCheckMu.Unlock()
+
+	if changed {
+		d.logger.Info("NAS reachability changed", zap.Bool("reachable", reachable))
+		// Trigger a state update to reflect the NAS change
+		d.check()
+	}
+}
+
+// getNASReachable returns the cached NAS reachability state
+func (d *Detector) getNASReachable() bool {
+	d.nasCheckMu.RLock()
+	defer d.nasCheckMu.RUnlock()
+	return d.nasReachable
+}
+
 // check performs a network state check
 func (d *Detector) check() {
 	state := d.detectState()
@@ -79,7 +131,9 @@ func (d *Detector) check() {
 			zap.Bool("safe", state.IsSafe),
 			zap.Bool("nas_reachable", state.NASReachable))
 
+		d.stateMu.Lock()
 		d.lastState = state
+		d.stateMu.Unlock()
 
 		select {
 		case d.stateChan <- state:
@@ -114,8 +168,9 @@ func (d *Detector) detectState() NetworkState {
 	}
 
 	// Check if NAS is reachable (only if on safe network)
+	// Use cached value from NAS watcher goroutine (non-blocking)
 	if state.IsSafe {
-		state.NASReachable = d.isNASReachable()
+		state.NASReachable = d.getNASReachable()
 	}
 
 	return state
@@ -231,6 +286,8 @@ func (d *Detector) isMountAccessible(mountPoint string) bool {
 
 // stateChanged checks if the network state has changed
 func (d *Detector) stateChanged(newState NetworkState) bool {
+	d.stateMu.RLock()
+	defer d.stateMu.RUnlock()
 	return d.lastState.Connected != newState.Connected ||
 		d.lastState.Type != newState.Type ||
 		d.lastState.SSID != newState.SSID ||
@@ -238,9 +295,11 @@ func (d *Detector) stateChanged(newState NetworkState) bool {
 		d.lastState.NASReachable != newState.NASReachable
 }
 
-// GetCurrentState returns the current network state (synchronous check)
+// GetCurrentState returns the cached network state (updated by background goroutine)
 func (d *Detector) GetCurrentState() NetworkState {
-	return d.detectState()
+	d.stateMu.RLock()
+	defer d.stateMu.RUnlock()
+	return d.lastState
 }
 
 // FormatState returns a human-readable network status string

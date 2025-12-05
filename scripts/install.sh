@@ -59,9 +59,12 @@ apt-get install -y \
     util-linux \
     exfat-fuse \
     exfatprogs \
-    dosfstools
+    dosfstools \
+    libzmq5 \
+    libzmq3-dev \
+    pkg-config
 
-log_success "System dependencies installed"
+log_success "System dependencies installed (including ZeroMQ)"
 
 # ===== Create System User =====
 log_info "Creating system user 'sdcard'..."
@@ -130,6 +133,7 @@ chmod +x /opt/rpi-sdcard-reader/epaper-service/*.py
 
 # Install Python dependencies
 log_info "Installing Python dependencies..."
+pip3 install --break-system-packages pyzmq
 pip3 install --break-system-packages -r /opt/rpi-sdcard-reader/epaper-service/requirements.txt
 
 # Install Waveshare e-Paper library manually (PyPI package is incomplete)
