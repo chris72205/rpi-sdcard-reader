@@ -5,8 +5,14 @@ Manages screen navigation stack and routing.
 """
 
 import logging
+import sys
+from pathlib import Path
 from typing import List, Dict, Type, Optional
 from .base_screen import BaseScreen
+
+# Add parent directory to path for render_epoch_tracker import
+sys.path.insert(0, str(Path(__file__).parent.parent))
+from render_epoch_tracker import RenderEpochTracker
 
 logger = logging.getLogger(__name__)
 
@@ -19,6 +25,9 @@ class ScreenNavigator:
         self.server = server
         self.screen_stack: List[BaseScreen] = []
         self.screen_registry: Dict[str, Type[BaseScreen]] = {}
+        self.pending_render = False  # Track if render is needed
+        self.pending_render_time = 0  # When render was marked as needed
+        self.epoch_tracker = RenderEpochTracker()  # Track events for display sync
 
     def register_screen(self, name: str, screen_class: Type[BaseScreen]):
         """Register a screen type
@@ -51,10 +60,14 @@ class ScreenNavigator:
         screen.on_enter()
         self.screen_stack.append(screen)
 
-        logger.info(f"Navigated to screen: {screen_name} (stack depth: {len(self.screen_stack)})")
+        # Record navigation event
+        epoch = self.epoch_tracker.record_event("navigate_push")
+        logger.info(f"Navigated to screen: {screen_name} (stack depth: {len(self.screen_stack)}), epoch: {epoch}")
 
-        # Render
+        # Render immediately for navigation
         self.render_current()
+        import time
+        self.server.last_render_time = time.time()  # Update last render time to prevent immediate re-render
 
     def pop_screen(self):
         """Go back to previous screen"""
@@ -66,24 +79,56 @@ class ScreenNavigator:
         current = self.screen_stack.pop()
         current.on_exit()
 
-        logger.info(f"Popped screen, returning to previous (stack depth: {len(self.screen_stack)})")
+        # Record navigation event
+        epoch = self.epoch_tracker.record_event("navigate_pop")
+        logger.info(f"Popped screen, returning to previous (stack depth: {len(self.screen_stack)}), epoch: {epoch}")
 
-        # Re-enter previous
+        # Re-enter previous and render immediately
         if self.screen_stack:
             self.screen_stack[-1].on_enter()
             self.render_current()
+            import time
+            self.server.last_render_time = time.time()  # Update last render time to prevent immediate re-render
 
     def get_current_screen(self) -> Optional[BaseScreen]:
         """Get current screen"""
         return self.screen_stack[-1] if self.screen_stack else None
 
     def render_current(self):
-        """Re-render current screen"""
+        """Re-render current screen with epoch tracking"""
         screen = self.get_current_screen()
         if screen:
-            self.renderer.render_screen(screen, self.server.state)
+            # Mark render start and capture epoch
+            render_epoch = self.epoch_tracker.start_render()
+            logger.debug(f"Starting render at epoch {render_epoch}")
+
+            try:
+                self.renderer.render_screen(screen, self.server.state)
+                self.pending_render = False  # Clear pending flag after render
+
+                # Mark render complete
+                self.epoch_tracker.complete_render()
+                logger.debug(f"Completed render for epoch {render_epoch}")
+
+            except Exception as e:
+                logger.error(f"Render failed: {e}", exc_info=True)
+                # Reset rendering flag on error so we can retry
+                self.epoch_tracker._rendering = False
+                raise
         else:
             logger.warning("No current screen to render")
+
+    def mark_render_needed(self):
+        """Mark that a render is needed (will be processed on next update cycle)"""
+        if not self.pending_render:
+            # Only set time on first mark (not on subsequent presses)
+            import time
+            self.pending_render_time = time.time()
+        self.pending_render = True
+
+    def has_pending_render(self):
+        """Check if render is pending"""
+        return self.pending_render
 
     def handle_button_press(self, button_name: str):
         """Route button press to current screen's footer config
@@ -91,6 +136,10 @@ class ScreenNavigator:
         Args:
             button_name: Name of button pressed (e.g., 'button1')
         """
+        # Record button press event for display sync tracking
+        epoch = self.epoch_tracker.record_event("button_press")
+        logger.debug(f"Button {button_name} pressed, epoch: {epoch}")
+
         screen = self.get_current_screen()
         if not screen:
             logger.warning(f"No current screen to handle button: {button_name}")

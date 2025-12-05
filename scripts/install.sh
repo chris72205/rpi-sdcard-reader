@@ -149,14 +149,13 @@ log_success "Python service installed"
 # ===== Install Configuration Files =====
 log_info "Installing configuration files..."
 
-# Check if config already exists
+# Only copy config if it doesn't exist (preserve user customizations)
 if [ -f "/etc/sdcard-manager/config.yaml" ]; then
-    log_warning "Config file already exists, creating backup..."
-    cp /etc/sdcard-manager/config.yaml /etc/sdcard-manager/config.yaml.backup.$(date +%s)
+    log_info "Config file already exists, preserving existing configuration"
+else
+    log_info "Creating new config file from example"
+    cp "$PROJECT_ROOT/configs/config.yaml.example" /etc/sdcard-manager/config.yaml
 fi
-
-# Copy example configs
-cp "$PROJECT_ROOT/configs/config.yaml.example" /etc/sdcard-manager/config.yaml
 cp "$PROJECT_ROOT/configs/network-config.json" /etc/sdcard-manager/network-config.json
 cp "$PROJECT_ROOT/configs/card-mappings.json" /etc/sdcard-manager/card-mappings.json
 

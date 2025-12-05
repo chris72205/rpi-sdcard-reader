@@ -25,8 +25,9 @@ from typing import Optional
 
 from display_renderer import DisplayRenderer, ScreenMode
 from button_handler import ButtonHandler
-from screens import ScreenNavigator, HomeScreen, SettingsScreen
+from screens import ScreenNavigator, HomeScreen, SettingsScreen, DisplayTimeScreen
 from protocol import MessageType, ButtonEvent, Command, Response, ErrorMessage
+from time_formatter import TimeFormatter
 
 # Configure logging
 logging.basicConfig(
@@ -81,6 +82,14 @@ class EPaperServer:
         # Register available screens
         self.navigator.register_screen('home', HomeScreen)
         self.navigator.register_screen('settings', SettingsScreen)
+        self.navigator.register_screen('display_time', DisplayTimeScreen)
+
+        # Start with home screen
+        self.navigator.push_screen('home')
+
+        # Render debouncing for button-triggered updates
+        self.last_render_time = 0
+        self.render_debounce_delay = 0.15  # 150ms debounce for menu navigation (shorter for better responsiveness)
 
         # Outgoing message queue (Python → Go)
         self.outgoing_queue = queue.Queue()
@@ -92,7 +101,12 @@ class EPaperServer:
 
     def update_system_info(self):
         """Update system info (time only - network status comes from Go service)"""
-        self.state['time'] = datetime.now().strftime('%H:%M:%S')
+        # Get format from state (set by Go service)
+        time_format = self.state.get('display_time_format', 'UTC_24HR')
+        logger.debug(f"Formatting time with format: {time_format}")
+
+        # Format time using TimeFormatter
+        self.state['time'] = TimeFormatter.format_time(time_format)
         # Note: ip_address, ssd_space_gb, and network_status are updated
         # by the Go service via status_update messages
 
@@ -102,64 +116,8 @@ class EPaperServer:
         Args:
             button_name: Name of the button that was pressed
         """
-        with self.screen_lock:
-            current_screen = self.current_screen
-
-        # Button 4: Toggle between home and settings
-        if button_name == 'button4':
-            with self.screen_lock:
-                # Toggle screen mode
-                if self.current_screen == ScreenMode.HOME:
-                    self.current_screen = ScreenMode.SETTINGS
-                    self.selected_menu_index = 0  # Reset menu selection
-                    logger.info("Switched to SETTINGS screen")
-                else:
-                    self.current_screen = ScreenMode.HOME
-                    logger.info("Switched to HOME screen")
-
-                    # Returning to home - apply pending update if any
-                    if self.pending_update:
-                        logger.info("Applying buffered update")
-                        # Update state with buffered data
-                        for key, value in self.pending_update.items():
-                            self.state[key] = value
-                        self.pending_update = None
-
-            # Render appropriate screen
-            self.update_system_info()
-            self.renderer.render(self.state, self.current_screen, self.selected_menu_index)
-            logger.info(f"Display updated to {self.current_screen.name} screen")
-
-        # Button 1: Move up (only in settings)
-        elif button_name == 'button1' and current_screen == ScreenMode.SETTINGS:
-            with self.screen_lock:
-                # Move selection up
-                self.selected_menu_index = max(self.selected_menu_index - 1, 0)
-                logger.info(f"Menu up: selected index {self.selected_menu_index}")
-
-            # Re-render settings screen
-            self.update_system_info()
-            self.renderer.render(self.state, self.current_screen, self.selected_menu_index)
-
-        # Button 2: Move down (only in settings)
-        elif button_name == 'button2' and current_screen == ScreenMode.SETTINGS:
-            with self.screen_lock:
-                # Move selection down (max 2 items: index 0-1)
-                self.selected_menu_index = min(self.selected_menu_index + 1, 1)
-                logger.info(f"Menu down: selected index {self.selected_menu_index}")
-
-            # Re-render settings screen
-            self.update_system_info()
-            self.renderer.render(self.state, self.current_screen, self.selected_menu_index)
-
-        # Button 3: Select current item (only in settings)
-        elif button_name == 'button3' and current_screen == ScreenMode.SETTINGS:
-            with self.screen_lock:
-                selected_index = self.selected_menu_index
-
-            logger.info(f"Menu item selected: index {selected_index}")
-            # TODO: Implement actual setting changes here
-            # For now, just log the selection
+        # Route button press through navigator (new architecture)
+        self.navigator.handle_button_press(button_name)
 
     def send_button_event(self, button_name: str, screen_name: str, action: str = "button_press"):
         """Send button event to Go service
@@ -198,15 +156,20 @@ class EPaperServer:
             params=params or {}
         )
         self.outgoing_queue.put(cmd)
-        logger.info(f"Queued command: {command} (id: {msg_id})")
+        logger.info(f"Queued command: {command} with params: {params} (id: {msg_id})")
         return msg_id
 
     def should_update_display(self):
         """Check if display should be updated"""
-        # Don't update if on settings screen
-        with self.screen_lock:
-            if self.current_screen == ScreenMode.SETTINGS:
-                return False
+        # Don't update if not on home screen
+        current_screen = self.navigator.get_current_screen()
+        if not current_screen:
+            return False
+
+        # Only update if on home screen
+        from screens import HomeScreen
+        if not isinstance(current_screen, HomeScreen):
+            return False
 
         now = time.time()
 
@@ -266,7 +229,7 @@ class EPaperServer:
 
             # Initial display render
             self.update_system_info()
-            self.renderer.render(self.state, self.current_screen)
+            self.navigator.render_current()
             self.last_update = time.time()
 
             # Main server loop
@@ -282,18 +245,40 @@ class EPaperServer:
                     # Check if we should do a time-only fast refresh
                     if self.should_update_time_only():
                         # Update time only (no network info update)
-                        self.state['time'] = datetime.now().strftime('%H:%M:%S')
-                        self.renderer.render(self.state, self.current_screen)
+                        self.update_system_info()
+                        self.navigator.render_current()
                         self.last_time_update = time.time()
                         logger.debug("Time-only fast refresh (every 20s)")
 
                     # Periodic full display update (content changes)
                     elif self.should_update_display():
                         self.update_system_info()
-                        self.renderer.render(self.state, self.current_screen)
+                        self.navigator.render_current()
                         self.last_update = time.time()
                         self.last_time_update = time.time()
+                        self.last_render_time = time.time()
                         logger.debug("Full content update")
+
+                    # Process pending renders with debounce (menu navigation)
+                    if self.navigator.has_pending_render():
+                        # Check time since pending render was marked (not last render)
+                        time_since_pending = time.time() - self.navigator.pending_render_time
+                        if time_since_pending >= self.render_debounce_delay:
+                            self.update_system_info()
+                            self.navigator.render_current()
+                            self.last_render_time = time.time()
+                            logger.debug(f"Debounced render after {time_since_pending:.3f}s delay")
+
+                    # Check if display is stale (events occurred after last render)
+                    elif self.navigator.epoch_tracker.is_stale() and not self.navigator.epoch_tracker.is_rendering():
+                        # Add minimum render interval to prevent render storm
+                        time_since_last_render = time.time() - self.last_render_time
+                        if time_since_last_render >= 0.5:  # Minimum 500ms between renders
+                            logger.info("Display stale, triggering sync render")
+                            self.navigator.pending_render = False  # Clear pending flag
+                            self.update_system_info()
+                            self.navigator.render_current()
+                            self.last_render_time = time.time()
 
                     # Small sleep to prevent CPU spinning
                     time.sleep(0.1)
@@ -343,12 +328,20 @@ class EPaperServer:
                     logger.error(f"Failed to request full update: {e}")
 
             # Send any queued outgoing messages on this connection
+            queue_size = self.outgoing_queue.qsize()
+            if queue_size > 0:
+                logger.info(f"Processing {queue_size} queued messages")
+
             while not self.outgoing_queue.empty():
                 try:
                     msg = self.outgoing_queue.get_nowait()
                     msg_json = msg.to_json()
+                    logger.info(f"Sending message: type={msg.type}, has_command={hasattr(msg, 'command')}")
                     conn.sendall(msg_json.encode('utf-8') + b'\n')
-                    logger.debug(f"Sent queued message: {msg.type}")
+                    if hasattr(msg, 'command'):
+                        logger.info(f"✓ Sent command via socket: {msg.command}")
+                    else:
+                        logger.info(f"✓ Sent message: {msg.type}")
                 except queue.Empty:
                     break
                 except Exception as e:
@@ -374,14 +367,15 @@ class EPaperServer:
             # Update state from message data
             data = msg.get('data', {})
 
-            # Check if we're on settings screen
-            with self.screen_lock:
-                on_settings = self.current_screen == ScreenMode.SETTINGS
+            # Check if we're on home screen
+            current_screen = self.navigator.get_current_screen()
+            from screens import HomeScreen
+            on_home = isinstance(current_screen, HomeScreen)
 
-            if on_settings:
-                # Buffer the update instead of rendering
+            if not on_home:
+                # Buffer the update instead of rendering (we're on settings or sub-menu)
                 self.pending_update = data.copy()
-                logger.info(f"Update buffered (on settings screen): {data.get('operation', 'N/A')}")
+                logger.info(f"Update buffered (not on home screen): {data.get('operation', 'N/A')}")
                 return
 
             # Update state and render (only if on home screen)
@@ -411,13 +405,34 @@ class EPaperServer:
             if 'errors' in data:
                 self.state['errors'] = data['errors']
 
-            # Update system info and render
-            self.update_system_info()
-            self.renderer.render(self.state, self.current_screen)
-            self.last_update = time.time()
-            self.last_time_update = time.time()  # Reset time update timer
+            # Update display_time_format if provided
+            if 'display_time_format' in data:
+                old_format = self.state.get('display_time_format')
+                new_format = data['display_time_format']
+                logger.info(f"Received display_time_format in status update: {new_format} (previous: {old_format})")
+                if old_format != new_format:
+                    logger.info(f"Display time format changed: {old_format} -> {new_format}")
+                    self.state['display_time_format'] = new_format
+                    # Time format change should trigger full refresh
+                    self.last_full_refresh_time = 0
+                else:
+                    # Even if unchanged, update state to ensure consistency
+                    self.state['display_time_format'] = new_format
+                    logger.debug(f"Display time format unchanged: {new_format}")
 
-            logger.info(f"Rendered: {self.state['operation']}")
+            # Update system info
+            self.update_system_info()
+
+            # Only render if on home screen (other screens manage their own rendering)
+            from screens import HomeScreen
+            current_screen = self.navigator.get_current_screen()
+            if isinstance(current_screen, HomeScreen):
+                self.navigator.render_current()
+                self.last_update = time.time()
+                self.last_time_update = time.time()  # Reset time update timer
+                logger.info(f"Rendered: {self.state['operation']}")
+            else:
+                logger.debug(f"Status update received while on {type(current_screen).__name__}, not rendering")
 
         except json.JSONDecodeError as e:
             logger.error(f"Invalid JSON: {e}")

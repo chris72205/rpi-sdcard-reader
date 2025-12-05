@@ -10,4 +10,7 @@ spidev==3.6
 # Using rpi-lgpio (drop-in replacement for RPi.GPIO that supports all Pi models including Pi 5)
 rpi-lgpio
 
+# Timezone support for time formatting
+pytz
+
 # Note: Pillow (python3-pil) is installed via apt-get in install script

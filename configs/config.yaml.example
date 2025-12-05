@@ -26,7 +26,7 @@ network:
 display:
   socket_path: /var/lib/sdcard-manager/epaper-display.sock
   update_during_copy_seconds: 45
-  update_idle_seconds: 300
+  update_idle_seconds: 20
   connection_timeout_seconds: 2
 
 cards:

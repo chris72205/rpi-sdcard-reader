@@ -106,7 +106,7 @@ type ButtonEventHandler func(event ButtonEvent)
 type CommandHandler func(cmd Command) Response
 
 // SendUpdate sends a status update to the display
-func (c *Client) SendUpdate(operation, detail string, progress *state.TransferProgress, netState network.NetworkState) error {
+func (c *Client) SendUpdate(operation, detail string, progress *state.TransferProgress, netState network.NetworkState, settings map[string]string) error {
 	// Get current time
 	now := time.Now()
 
@@ -126,6 +126,13 @@ func (c *Client) SendUpdate(operation, detail string, progress *state.TransferPr
 		"ip_address":     netState.IPAddress,
 		"network_status": network.FormatState(netState),
 		"errors":         []string{},
+	}
+
+	// Add display_time_format setting if available
+	if settings != nil {
+		if timeFormat, ok := settings["display_time_format"]; ok {
+			data["display_time_format"] = timeFormat
+		}
 	}
 
 	// Add progress if available
@@ -177,8 +184,8 @@ func (c *Client) sendMessage(msg DisplayMessage) error {
 		zap.String("operation", msg.Data["operation"].(string)))
 
 	// Receive any queued messages from Python service
-	// Set read deadline for receiving responses
-	conn.SetReadDeadline(time.Now().Add(1 * time.Second))
+	// Set read deadline for receiving responses (longer timeout for queued messages)
+	conn.SetReadDeadline(time.Now().Add(3 * time.Second))
 
 	// Read messages until connection closes or timeout
 	decoder := json.NewDecoder(conn)
@@ -287,12 +294,13 @@ func (c *Client) UpdateLoop(
 	getDetail func() string,
 	getProgress func() *state.TransferProgress,
 	getNetworkState func() network.NetworkState,
+	getSettings func() map[string]string,
 	getUpdateInterval func() time.Duration,
 ) {
 	c.logger.Info("Starting display update loop")
 
 	// Send initial update
-	c.sendUpdateSafe(getOperation(), getDetail(), getProgress(), getNetworkState())
+	c.sendUpdateSafe(getOperation(), getDetail(), getProgress(), getNetworkState(), getSettings())
 
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
@@ -309,7 +317,7 @@ func (c *Client) UpdateLoop(
 			// Check if it's time for an update
 			interval := getUpdateInterval()
 			if time.Since(lastUpdate) >= interval {
-				c.sendUpdateSafe(getOperation(), getDetail(), getProgress(), getNetworkState())
+				c.sendUpdateSafe(getOperation(), getDetail(), getProgress(), getNetworkState(), getSettings())
 				lastUpdate = time.Now()
 			}
 		}
@@ -317,8 +325,8 @@ func (c *Client) UpdateLoop(
 }
 
 // sendUpdateSafe sends an update and logs errors instead of returning them
-func (c *Client) sendUpdateSafe(operation, detail string, progress *state.TransferProgress, netState network.NetworkState) {
-	if err := c.SendUpdate(operation, detail, progress, netState); err != nil {
+func (c *Client) sendUpdateSafe(operation, detail string, progress *state.TransferProgress, netState network.NetworkState, settings map[string]string) {
+	if err := c.SendUpdate(operation, detail, progress, netState, settings); err != nil {
 		c.logger.Warn("Failed to send display update", zap.Error(err))
 	}
 }

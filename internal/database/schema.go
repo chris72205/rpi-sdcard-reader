@@ -9,7 +9,7 @@ import (
 
 const (
 	// CurrentSchemaVersion tracks the latest schema version
-	CurrentSchemaVersion = 1
+	CurrentSchemaVersion = 2
 )
 
 // Schema contains all table creation statements
@@ -86,6 +86,15 @@ var Schema = []string{
 		errors_count INTEGER DEFAULT 0
 	)`,
 
+	// Settings table - User preferences
+	`CREATE TABLE IF NOT EXISTS settings (
+		key TEXT PRIMARY KEY,
+		value TEXT NOT NULL,
+		type TEXT NOT NULL,
+		updated_at TEXT NOT NULL,
+		description TEXT
+	)`,
+
 	// Schema version table
 	`CREATE TABLE IF NOT EXISTS schema_version (
 		version INTEGER PRIMARY KEY,
@@ -103,6 +112,7 @@ var Schema = []string{
 	`CREATE INDEX IF NOT EXISTS idx_events_level ON events(level)`,
 	`CREATE INDEX IF NOT EXISTS idx_events_category ON events(category)`,
 	`CREATE INDEX IF NOT EXISTS idx_stats_date ON stats(date)`,
+	`CREATE INDEX IF NOT EXISTS idx_settings_key ON settings(key)`,
 }
 
 // DB wraps a sql.DB connection
@@ -168,14 +178,76 @@ func (db *DB) initSchema() error {
 		if err != nil {
 			return fmt.Errorf("failed to insert schema version: %w", err)
 		}
+
+		// Initialize default settings for new database
+		if err := db.initializeDefaultSettings(tx); err != nil {
+			return fmt.Errorf("failed to initialize default settings: %w", err)
+		}
 	} else if err != nil {
 		return fmt.Errorf("failed to query schema version: %w", err)
+	} else if version < CurrentSchemaVersion {
+		// Migration needed
+		if err := db.migrateSchema(tx, version, CurrentSchemaVersion); err != nil {
+			return fmt.Errorf("failed to migrate schema from v%d to v%d: %w", version, CurrentSchemaVersion, err)
+		}
+
+		// Update schema version
+		_, err = tx.Exec(
+			"INSERT INTO schema_version (version, applied_at) VALUES (?, datetime('now'))",
+			CurrentSchemaVersion,
+		)
+		if err != nil {
+			return fmt.Errorf("failed to update schema version: %w", err)
+		}
 	}
 
 	// Commit transaction
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("failed to commit schema initialization: %w", err)
 	}
+
+	return nil
+}
+
+// migrateSchema handles schema migrations between versions
+func (db *DB) migrateSchema(tx *sql.Tx, fromVersion, toVersion int) error {
+	// Apply migrations sequentially
+	for v := fromVersion; v < toVersion; v++ {
+		switch v {
+		case 1:
+			// Migration from v1 to v2: Add settings table (already created by Schema statements)
+			// Initialize default settings
+			if err := db.initializeDefaultSettings(tx); err != nil {
+				return fmt.Errorf("failed to initialize settings in v1->v2 migration: %w", err)
+			}
+		default:
+			return fmt.Errorf("no migration path defined for version %d", v)
+		}
+	}
+	return nil
+}
+
+// initializeDefaultSettings inserts default settings into the database
+// Only inserts if the setting doesn't already exist (preserves user values)
+func (db *DB) initializeDefaultSettings(tx *sql.Tx) error {
+	// Check if display_time_format already exists
+	var existingValue string
+	err := tx.QueryRow("SELECT value FROM settings WHERE key = ?", "display_time_format").Scan(&existingValue)
+
+	if err == sql.ErrNoRows {
+		// Setting doesn't exist, insert default
+		_, err = tx.Exec(`
+			INSERT INTO settings (key, value, type, updated_at, description)
+			VALUES (?, ?, ?, datetime('now'), ?)
+		`, "display_time_format", "UTC_24HR", "string", "Time display format (UTC_24HR, CENTRAL_24HR, UTC_12HR, CENTRAL_12HR)")
+
+		if err != nil {
+			return fmt.Errorf("failed to insert default display_time_format setting: %w", err)
+		}
+	} else if err != nil {
+		return fmt.Errorf("failed to check for existing display_time_format: %w", err)
+	}
+	// else: setting already exists, preserve it
 
 	return nil
 }

@@ -13,6 +13,18 @@ logger = logging.getLogger(__name__)
 class HomeScreen(BaseScreen):
     """Main status display screen"""
 
+    def on_enter(self):
+        """Called when entering home screen - apply any pending updates"""
+        super().on_enter()
+
+        # Apply pending updates if any (when returning from settings)
+        if self.navigator.server.pending_update:
+            logger.info("Applying buffered update")
+            # Update state with buffered data
+            for key, value in self.navigator.server.pending_update.items():
+                self.navigator.server.state[key] = value
+            self.navigator.server.pending_update = None
+
     def get_footer_config(self) -> FooterConfig:
         """Return footer button configuration for home screen"""
         return FooterConfig(

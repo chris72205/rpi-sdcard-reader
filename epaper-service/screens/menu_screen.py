@@ -34,13 +34,19 @@ class MenuScreen(BaseScreen):
         """Move selection up"""
         self.selected_index = max(0, self.selected_index - 1)
         logger.debug(f"Menu up: selected index {self.selected_index}")
-        self.navigator.render_current()
+
+        # Record state change event
+        self.navigator.epoch_tracker.record_event("menu_move")
+        self.navigator.mark_render_needed()  # Mark pending instead of immediate render
 
     def move_down(self):
         """Move selection down"""
         self.selected_index = min(len(self.items) - 1, self.selected_index + 1)
         logger.debug(f"Menu down: selected index {self.selected_index}")
-        self.navigator.render_current()
+
+        # Record state change event
+        self.navigator.epoch_tracker.record_event("menu_move")
+        self.navigator.mark_render_needed()  # Mark pending instead of immediate render
 
     def select_item(self):
         """Select current menu item"""
