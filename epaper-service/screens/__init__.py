@@ -11,6 +11,8 @@ from .home_screen import HomeScreen
 from .settings_screen import SettingsScreen
 from .selection_menu_screen import SelectionMenuScreen
 from .display_time_screen import DisplayTimeScreen
+from .checkbox_menu_screen import CheckboxMenuScreen
+from .sync_settings_screen import SyncSettingsScreen
 
 __all__ = [
     'BaseScreen',
@@ -23,4 +25,6 @@ __all__ = [
     'SettingsScreen',
     'SelectionMenuScreen',
     'DisplayTimeScreen',
+    'CheckboxMenuScreen',
+    'SyncSettingsScreen',
 ]

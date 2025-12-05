@@ -23,7 +23,7 @@ from typing import Optional
 
 from display_renderer import DisplayRenderer, ScreenMode
 from button_handler import ButtonHandler
-from screens import ScreenNavigator, HomeScreen, SettingsScreen, DisplayTimeScreen
+from screens import ScreenNavigator, HomeScreen, SettingsScreen, DisplayTimeScreen, SyncSettingsScreen
 from protocol import MessageType, ButtonEvent, Command, Response, ErrorMessage
 from time_formatter import TimeFormatter
 
@@ -67,7 +67,8 @@ class EPaperServer:
             'ssd_space_gb': 0.0,
             'ip_address': '...',
             'network_status': 'Awaiting network info',
-            'errors': []
+            'errors': [],
+            'unknown_card': None  # Will be populated when unknown card detected
         }
 
         # Last update time for periodic refresh
@@ -92,6 +93,7 @@ class EPaperServer:
         self.navigator.register_screen('home', HomeScreen)
         self.navigator.register_screen('settings', SettingsScreen)
         self.navigator.register_screen('display_time', DisplayTimeScreen)
+        self.navigator.register_screen('sync_settings', SyncSettingsScreen)
 
         # Start with home screen (requires pending_update to be defined first)
         self.navigator.push_screen('home')
@@ -335,6 +337,9 @@ class EPaperServer:
 
             if 'errors' in data:
                 self.state['errors'] = data['errors']
+
+            if 'unknown_card' in data:
+                self.state['unknown_card'] = data['unknown_card']
 
             # Update display_time_format if provided
             if 'display_time_format' in data:

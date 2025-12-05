@@ -153,7 +153,7 @@ type ButtonEventHandler func(event ButtonEvent)
 type CommandHandler func(cmd Command) Response
 
 // SendUpdate sends a status update to the display
-func (c *Client) SendUpdate(operation, detail string, progress *state.TransferProgress, netState network.NetworkState, settings map[string]string) error {
+func (c *Client) SendUpdate(operation, detail string, progress *state.TransferProgress, netState network.NetworkState, settings map[string]string, unknownCard *storage.UnknownCardInfo) error {
 	// Get current time
 	now := time.Now()
 
@@ -173,6 +173,18 @@ func (c *Client) SendUpdate(operation, detail string, progress *state.TransferPr
 		"ip_address":     netState.IPAddress,
 		"network_status": network.FormatState(netState),
 		"errors":         []string{},
+	}
+
+	// Always include unknown_card field (null if no card, so Python clears state)
+	if unknownCard != nil {
+		data["unknown_card"] = map[string]interface{}{
+			"uuid":        unknownCard.UUID,
+			"mount_point": unknownCard.MountPoint,
+			"total_gb":    unknownCard.TotalGB,
+			"used_gb":     unknownCard.UsedGB,
+		}
+	} else {
+		data["unknown_card"] = nil
 	}
 
 	// Add display_time_format setting if available
@@ -386,11 +398,12 @@ func (c *Client) UpdateLoop(
 	getNetworkState func() network.NetworkState,
 	getSettings func() map[string]string,
 	getUpdateInterval func() time.Duration,
+	getUnknownCard func() *storage.UnknownCardInfo,
 ) {
 	c.logger.Info("Starting display update loop")
 
 	// Send initial update
-	c.sendUpdateSafe(getOperation(), getDetail(), getProgress(), getNetworkState(), getSettings())
+	c.sendUpdateSafe(getOperation(), getDetail(), getProgress(), getNetworkState(), getSettings(), getUnknownCard())
 
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
@@ -407,14 +420,14 @@ func (c *Client) UpdateLoop(
 			// Immediate update triggered by an event
 			operation := getOperation()
 			c.logger.Info("Processing triggered display update", zap.String("operation", operation))
-			c.sendUpdateSafe(operation, getDetail(), getProgress(), getNetworkState(), getSettings())
+			c.sendUpdateSafe(operation, getDetail(), getProgress(), getNetworkState(), getSettings(), getUnknownCard())
 			lastUpdate = time.Now()
 
 		case <-ticker.C:
 			// Check if it's time for a periodic update
 			interval := getUpdateInterval()
 			if time.Since(lastUpdate) >= interval {
-				c.sendUpdateSafe(getOperation(), getDetail(), getProgress(), getNetworkState(), getSettings())
+				c.sendUpdateSafe(getOperation(), getDetail(), getProgress(), getNetworkState(), getSettings(), getUnknownCard())
 				lastUpdate = time.Now()
 			}
 		}
@@ -422,8 +435,8 @@ func (c *Client) UpdateLoop(
 }
 
 // sendUpdateSafe sends an update and logs errors instead of returning them
-func (c *Client) sendUpdateSafe(operation, detail string, progress *state.TransferProgress, netState network.NetworkState, settings map[string]string) {
-	if err := c.SendUpdate(operation, detail, progress, netState, settings); err != nil {
+func (c *Client) sendUpdateSafe(operation, detail string, progress *state.TransferProgress, netState network.NetworkState, settings map[string]string, unknownCard *storage.UnknownCardInfo) {
+	if err := c.SendUpdate(operation, detail, progress, netState, settings, unknownCard); err != nil {
 		c.logger.Warn("Failed to send display update", zap.Error(err))
 	}
 }

@@ -27,13 +27,31 @@ class HomeScreen(BaseScreen):
 
     def get_footer_config(self) -> FooterConfig:
         """Return footer button configuration for home screen"""
+        # Check if unknown card is present
+        unknown_card = self.navigator.server.state.get('unknown_card')
+
+        button1 = None
+        if unknown_card:
+            button1 = ButtonAction(
+                label="Eject",
+                handler=lambda: self._eject_unknown_card()
+            )
+
         return FooterConfig(
-            # Buttons 1-3 are not used on home screen
+            button1=button1,
             button4=ButtonAction(
                 label="Settings",
                 handler=lambda: self.navigator.push_screen('settings')
             )
         )
+
+    def _eject_unknown_card(self):
+        """Handle eject button press - send command to Go service"""
+        logger.info("Eject button pressed - sending command to Go service")
+        self.navigator.server.send_command("eject_unknown_card")
+        # Optional: Show immediate feedback
+        self.navigator.server.state['operation_detail'] = "Ejecting card..."
+        self.navigator.mark_render_needed()
 
     def render_content(self, draw, state, y_start, y_end):
         """Render operation status, progress, SSD space, errors

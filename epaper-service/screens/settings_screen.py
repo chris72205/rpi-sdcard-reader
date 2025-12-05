@@ -24,9 +24,8 @@ class SettingsScreen(MenuScreen):
                 action=lambda: self.navigator.push_screen('display_time')
             ),
             MenuItem(
-                label="Sync",
-                value_getter=lambda: "Enabled",  # TODO: Get actual value from config
-                action=self._toggle_sync  # TODO: Implement or navigate to sync settings
+                label="Synchronization",
+                action=lambda: self.navigator.push_screen('sync_settings')
             ),
             MenuItem(
                 label="Network",
@@ -37,12 +36,6 @@ class SettingsScreen(MenuScreen):
 
         super().__init__(navigator, menu_items, title="SETTINGS")
         logger.info("SettingsScreen initialized")
-
-    def _toggle_sync(self):
-        """Toggle sync setting"""
-        logger.info("Sync toggle requested - sending command to Go service")
-        self.navigator.server.send_command('toggle_sync')
-        # TODO: Wait for response and update display if needed
 
     def _configure_network(self):
         """Configure network settings"""

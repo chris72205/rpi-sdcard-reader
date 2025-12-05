@@ -79,6 +79,47 @@ func (m *Monitor) GetUnknownCardInfo() *UnknownCardInfo {
 	return &info
 }
 
+// EjectUnknownCard safely unmounts and removes the current unknown card
+func (m *Monitor) EjectUnknownCard() error {
+	m.unknownCardMu.Lock()
+	defer m.unknownCardMu.Unlock()
+
+	if m.unknownCard == nil {
+		return fmt.Errorf("no unknown card to eject")
+	}
+
+	mountPoint := m.unknownCard.MountPoint
+	uuid := m.unknownCard.UUID
+
+	m.logger.Info("Ejecting unknown card via user request",
+		zap.String("uuid", uuid),
+		zap.String("mount_point", mountPoint))
+
+	// Perform lazy unmount (reuse existing logic)
+	if err := m.lazyUnmount(mountPoint); err != nil {
+		m.logger.Error("Failed to eject unknown card",
+			zap.String("uuid", uuid),
+			zap.Error(err))
+		return fmt.Errorf("failed to eject card: %w", err)
+	}
+
+	// Remove from tracking
+	delete(m.seen, mountPoint)
+
+	// Clear unknown card state
+	m.unknownCard = nil
+
+	m.logger.Info("Unknown card ejected successfully", zap.String("uuid", uuid))
+
+	// Trigger callback for display update (called after mutex unlock via defer)
+	if m.onUnknownCardChange != nil {
+		// Use goroutine to prevent potential deadlock if callback tries to read state
+		go m.onUnknownCardChange()
+	}
+
+	return nil
+}
+
 // SetUnknownCardCallback sets the callback to be called when unknown card state changes
 func (m *Monitor) SetUnknownCardCallback(callback UnknownCardCallback) {
 	m.onUnknownCardChange = callback
