@@ -39,9 +39,9 @@ class TimeFormatter:
 
             # Apply format
             if '12HR' in format_setting:
-                # %I = 12-hour with leading zero, %M = minutes, %p = AM/PM
-                # Example: 08:34AM -> convert to lowercase: 08:34am
-                result = now.strftime('%I:%M%p').lower()
+                # %I = 12-hour with leading zero, %M = minutes, %S = seconds, %p = AM/PM
+                # Example: 08:34:15AM -> convert to lowercase: 08:34:15am
+                result = now.strftime('%I:%M:%S%p').lower()
                 logger.info(f"Formatted time (12HR): {result}")
                 return result
             else:

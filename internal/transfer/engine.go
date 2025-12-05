@@ -66,11 +66,13 @@ func (e *Engine) ProcessCard(ctx context.Context, cardInfo *storage.CardInfo) er
 		return fmt.Errorf("failed to get/create card: %w", err)
 	}
 
-	// Build destination path: {label}/{YYYY-MM-DD}
+	// Build destination path: {label}/{YYYY-MM-DD-UnixTimestamp}
 	now := time.Now()
 	dateStr := now.Format(e.cfg.Paths.DateFormat)
+	unixTimestamp := now.Unix()
+	dateWithTimestamp := fmt.Sprintf("%s-%d", dateStr, unixTimestamp)
 	destPath := strings.ReplaceAll(e.cfg.Paths.SSDPattern, "{label}", cardInfo.Label)
-	destPath = strings.ReplaceAll(destPath, "{date}", dateStr)
+	destPath = strings.ReplaceAll(destPath, "{date}", dateWithTimestamp)
 	ssdDestPath := filepath.Join(e.cfg.Storage.SSDMount, destPath)
 
 	// Scan files on SD card
@@ -246,44 +248,50 @@ func (e *Engine) copyToSSD(ctx context.Context, transfer *database.Transfer, fil
 
 // deleteFromSD deletes files from SD card after successful copy
 func (e *Engine) deleteFromSD(ctx context.Context, transfer *database.Transfer, files []*database.File) error {
-	e.logger.Info("Deleting files from SD card", zap.Int("count", len(files)))
+	// Get SD card mount point from first file's source path
+	if len(files) == 0 {
+		e.logger.Warn("No files to delete from SD")
+		return nil
+	}
 
+	// Extract SD card mount point (e.g., /mnt/sdcards/CAMERA-001)
+	// Assume all files are from same card
+	firstFile := files[0]
+	// Source path format: /mnt/sdcards/CAMERA-001/DCIM/100CANON/IMG_1234.JPG
+	// We want: /mnt/sdcards/CAMERA-001
+	parts := strings.Split(firstFile.SourcePath, string(filepath.Separator))
+	if len(parts) < 4 {
+		return fmt.Errorf("invalid source path format: %s", firstFile.SourcePath)
+	}
+	sdCardRoot := filepath.Join("/", parts[1], parts[2], parts[3])
+
+	e.logger.Info("Deleting image files from SD card",
+		zap.String("root", sdCardRoot))
+
+	// Delete only image files, preserve camera-specific files
+	deletedCount, err := e.copier.DeleteImageFiles(sdCardRoot)
+	if err != nil {
+		return fmt.Errorf("failed to delete image files: %w", err)
+	}
+
+	e.logger.Info("Image files deleted from SD card",
+		zap.Int("count", deletedCount),
+		zap.String("root", sdCardRoot))
+
+	// Mark all files as deleted in database
 	for _, file := range files {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-		}
-
-		// Skip if already deleted
-		if file.DeletedFromSD {
-			continue
-		}
-
-		// Only delete if copied to SSD
-		if !file.CopiedToSSD {
-			e.logger.Warn("Skipping deletion - file not yet copied to SSD", zap.String("path", file.SourcePath))
-			continue
-		}
-
-		// Delete file
-		if err := e.copier.DeleteFile(file.SourcePath); err != nil {
-			e.stateMgr.LogWarning("transfer", fmt.Sprintf("Failed to delete file: %s", file.SourcePath), &transfer.ID, nil, err.Error())
-			// Continue with other files even if one fails
-			continue
-		}
-
-		// Mark as deleted
-		if err := e.stateMgr.MarkFileDeletedFromSD(file.ID); err != nil {
-			return fmt.Errorf("failed to mark file deleted: %w", err)
+		if !file.DeletedFromSD {
+			if err := e.stateMgr.MarkFileDeletedFromSD(file.ID); err != nil {
+				return fmt.Errorf("failed to mark file deleted: %w", err)
+			}
 		}
 	}
 
+	// Update phase
 	if err := e.stateMgr.UpdateTransferPhase(transfer.ID, "deleting_complete"); err != nil {
 		return err
 	}
 
-	e.logger.Info("SD card cleanup complete")
 	return nil
 }
 

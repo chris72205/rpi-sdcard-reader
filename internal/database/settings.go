@@ -34,14 +34,26 @@ func (db *DB) GetSetting(key string) (*Setting, error) {
 	}
 
 	// Parse updated_at from SQLite datetime string format
-	// SQLite datetime('now') returns "YYYY-MM-DD HH:MM:SS"
+	// Try multiple formats to handle different SQLite timestamp formats
 	if updatedAtStr != "" {
-		parsedTime, err := time.Parse("2006-01-02 15:04:05", updatedAtStr)
-		if err != nil {
+		formats := []string{
+			"2006-01-02 15:04:05.999999999-07:00", // With microseconds and timezone
+			"2006-01-02 15:04:05.999999999",       // With microseconds, no timezone
+			"2006-01-02 15:04:05",                 // Basic format from datetime('now')
+		}
+
+		parsed := false
+		for _, format := range formats {
+			if parsedTime, err := time.Parse(format, updatedAtStr); err == nil {
+				setting.UpdatedAt = parsedTime
+				parsed = true
+				break
+			}
+		}
+
+		if !parsed {
 			// If parsing fails, leave UpdatedAt as zero value
 			// This is non-critical for functionality
-		} else {
-			setting.UpdatedAt = parsedTime
 		}
 	}
 
@@ -112,4 +124,38 @@ func (db *DB) DeleteSetting(key string) error {
 	}
 
 	return nil
+}
+
+// ResetAllData clears all database state and reinitializes defaults
+// This includes all cards, transfers, files, events, stats, and settings
+func (db *DB) ResetAllData() error {
+	tx, err := db.Begin()
+	if err != nil {
+		return fmt.Errorf("failed to begin transaction: %w", err)
+	}
+	defer tx.Rollback() // Rollback if not committed
+
+	// Delete in correct order: children first, then parents
+	// This respects FK constraints (transfers→cards, files→transfers, events→transfers/cards)
+	tables := []string{
+		"files",     // No FKs pointing to it
+		"events",    // No FKs pointing to it
+		"stats",     // No FKs (if exists)
+		"transfers", // Safe now (files/events deleted)
+		"cards",     // Safe now (transfers deleted)
+		"settings",  // No FKs
+	}
+
+	for _, table := range tables {
+		if _, err := tx.Exec(fmt.Sprintf("DELETE FROM %s", table)); err != nil {
+			return fmt.Errorf("failed to delete from %s: %w", table, err)
+		}
+	}
+
+	// Re-initialize default settings WITHIN the transaction
+	if err := db.initializeDefaultSettings(tx); err != nil {
+		return fmt.Errorf("failed to reinitialize settings: %w", err)
+	}
+
+	return tx.Commit()
 }

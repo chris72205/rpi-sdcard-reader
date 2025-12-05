@@ -47,6 +47,7 @@
 - Streaming SHA256 (no extra read pass)
 - Atomic operations: write to `.tmp` then rename
 - State persisted after each file with fsync
+- Directory structure: `/mnt/ssd/{label}/{date}-{timestamp}/` where timestamp is unix epoch to ensure uniqueness when same card used multiple times per day
 
 ### SD Card Identification
 1. Check for `.card-label.txt` in root (preferred)
@@ -98,6 +99,43 @@ sudo cp -r e-Paper/RaspberryPi_JetsonNano/python/lib/waveshare_epd /usr/local/li
 **Problem**: Display shows "Could not load fonts"
 **Solution**: `sudo apt-get install fonts-dejavu fonts-dejavu-core`
 
+## Logging Configuration
+
+Both services log to systemd journald with automatic size-based rotation:
+
+**Configuration**:
+- Location: `/etc/systemd/journald.conf.d/sdcard-manager.conf`
+- Max size: 500MB (automatically rotates when full)
+- No time-based deletion (keeps logs as long as space permits)
+- Estimated capacity: 500-1,250 days of logs
+
+**Go Application** (sdcard-manager):
+- Uses Uber Zap structured logging (JSON format)
+- Level configurable in `config.yaml` (default: info)
+- Output: journald via stdout
+
+**Python Service** (epaper-display):
+- Uses Python standard logging
+- Level: INFO (hardcoded)
+- Output: journald via stdout only (no local file)
+
+**View logs**:
+```bash
+# Both services
+sudo journalctl -u sdcard-manager -u epaper-display -f
+
+# Just Go app
+sudo journalctl -u sdcard-manager -f
+
+# Just Python service
+sudo journalctl -u epaper-display -f
+
+# Check disk usage
+journalctl --disk-usage
+```
+
+**Future**: Log offloading to NAS infrastructure is stubbed in `internal/logging/offloader.go` but not yet active.
+
 ## File Structure
 
 ```
@@ -110,6 +148,7 @@ internal/
   transfer/                          # File copy engine, checksums
   network/                           # Network detection, NAS verification
   display/                           # ZeroMQ client (PUSH/PULL)
+  logging/                           # Log offloader (stubbed for future NAS sync)
 epaper-service/
   epaper_server.py                   # ZeroMQ server (runs as root)
   display_renderer.py                # E-Paper rendering (uses epd2in7_V2)
@@ -153,6 +192,7 @@ See `internal/database/schema.go` for full DDL.
 - `/etc/sdcard-manager/network-config.json` - Safe networks + NAS
 - `/etc/sdcard-manager/card-mappings.json` - UUID→label mappings
 - `/etc/sdcard-manager/nas-credentials.conf` - CIFS credentials
+- `/etc/systemd/journald.conf.d/sdcard-manager.conf` - Log size limits (500MB max)
 
 ## Testing & Deployment
 
@@ -181,11 +221,37 @@ sudo journalctl -u sdcard-manager -f
 # [Python] 19:08:38.431 - Received message from Go
 ```
 
+## Auto-Sync Settings
+
+The system supports configurable automatic sync behavior when SD cards are inserted:
+
+### Settings (all default to disabled)
+- **Auto-sync known cards**: Automatically sync known cards when inserted (SD→SSD→NAS)
+- **Auto-sync unknown cards**: Automatically sync unknown cards to UUID-based folder `/mnt/ssd/UNKNOWN-{UUID}/`
+- **Auto-configure unknown cards**: Generate label and configure unknown cards automatically before syncing
+
+### Configuration
+- Settings stored in database `settings` table with keys: `sync_auto_known_cards`, `sync_auto_unknown_cards`, `sync_auto_configure_unknown`
+- Configured via e-Paper display: Settings → Synchronization
+- Checkboxes can be toggled independently
+
+### Behavior
+- **Known cards with auto-sync enabled**: Immediately starts SD→SSD→NAS transfer workflow
+- **Known cards with auto-sync disabled**: Card detected but waits for manual sync (future feature)
+- **Unknown cards with auto-configure enabled**: Generates label `CAMERA-{random}-{uuid[:8]}`, creates `.card-label.txt`, adds to database, then checks auto-sync known setting
+- **Unknown cards with auto-sync unknown enabled**: Syncs to UNKNOWN folder, card remains unknown
+- **All disabled**: Card detection displayed, no automatic action
+
+### File Deletion
+Only image/video files are deleted from SD after SSD copy:
+- **Deleted**: JPG, JPEG, RAW, CR2, CR3, NEF, ARW, DNG, ORF, RW2, PEF, RAF, MP4, MOV, AVI, MTS (hardcoded list in `transfer/copier.go`)
+- **Preserved**: Camera config files, firmware, hidden files (including `.card-label.txt`)
+
 ## Important Constraints
 
 1. **Never skip deletion**: Files MUST be deleted from SD after SSD copy (not after NAS)
 2. **Power-loss safety**: State persisted with fsync after every file operation
-3. **No auto-format**: Unknown SD cards rejected, never auto-format or auto-label
+3. **No auto-format**: Never auto-format SD cards (but auto-configuration of unknown cards is supported via settings)
 4. **Network isolation**: Never sync to NAS on untrusted networks
 5. **Display refresh limits**: Max every 45s to avoid e-Paper burn-in
 
@@ -206,6 +272,15 @@ sudo journalctl -u sdcard-manager -f
 4. **View state**: `cat /var/lib/sdcard-manager/state/sdcard-manager.db` (SQLite)
 5. **Network status**: `nmcli -t -f active,ssid dev wifi | grep '^yes'`
 6. **USB speed**: `lsusb -t` should show "5000M" for USB3 devices
+7. **View logs**: `sudo journalctl -u sdcard-manager -u epaper-display -f`
+8. **Check log disk usage**: `journalctl --disk-usage` (should be under 500MB)
+9. **Search logs**: `sudo journalctl -u sdcard-manager | grep -i error`
+10. **Logs since boot**: `sudo journalctl -u sdcard-manager -b`
+
+## Important Claude Development Rules
+
+- Never try to upload code on your own. Make changes in this repo and let the user know when it can be copied/deployed to the Raspberry Pi.
+- Always update docs whenever a feature is added or changed to eliminate stale documentation.
 
 ## Documentation
 

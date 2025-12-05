@@ -35,7 +35,10 @@ cards:
   require_label: true
 
 paths:
-  # Use {label} and {date} placeholders
+  # Pattern for organizing files on SSD and NAS
+  # {label}: SD card identifier (from .card-label.txt)
+  # {date}: Date in date_format, automatically suffixed with unix timestamp for uniqueness
+  #         Example: 2025-12-05-1733404800 (ensures unique directories when same card used multiple times per day)
   ssd_pattern: "{label}/{date}"
   nas_pattern: "{label}/{date}"
   date_format: "2006-01-02"

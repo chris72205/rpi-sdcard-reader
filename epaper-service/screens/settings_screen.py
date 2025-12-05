@@ -28,21 +28,13 @@ class SettingsScreen(MenuScreen):
                 action=lambda: self.navigator.push_screen('sync_settings')
             ),
             MenuItem(
-                label="Network",
-                value_getter=lambda: "Auto-connect",  # TODO: Get actual value
-                action=self._configure_network  # TODO: Implement or navigate to network settings
+                label="Reset All Settings",
+                action=lambda: self.navigator.push_screen('reset_confirm')
             ),
         ]
 
         super().__init__(navigator, menu_items, title="SETTINGS")
         logger.info("SettingsScreen initialized")
-
-    def _configure_network(self):
-        """Configure network settings"""
-        logger.info("Network configuration requested")
-        # TODO: Navigate to network settings screen or send command
-        # For now, just log
-        logger.info("Network configuration not yet implemented")
 
     def _get_display_time_label(self):
         """Get current display time format as user-friendly label"""

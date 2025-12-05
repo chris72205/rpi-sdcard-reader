@@ -275,6 +275,134 @@ sudo blkid /dev/sdb1
 sudo systemctl restart sdcard-manager
 ```
 
+## Auto-Configuration
+
+The system can automatically configure unknown cards with generated labels, eliminating manual configuration.
+
+### How It Works
+
+When auto-configuration is enabled and an unknown card is inserted:
+
+1. System generates unique label: `CAMERA-{random}-{uuid[:8]}`
+   - `{random}`: 4 random alphanumeric characters
+   - `{uuid[:8]}`: First 8 characters of card UUID
+   - Example: `CAMERA-x7k9-a1b2c3d4`
+
+2. Creates `.card-label.txt` on SD card with generated label
+
+3. Adds UUID→label mapping to database
+
+4. Card becomes "known" for future insertions
+
+5. If "Auto-sync known cards" enabled: proceeds with sync
+
+6. If "Auto-sync known cards" disabled: waits for manual sync
+
+### Enabling Auto-Configuration
+
+**Via e-Paper Display**:
+1. Press Settings button
+2. Select "Synchronization"
+3. Check "Auto-configure unknown cards"
+4. Press Back to save
+
+**Direct Database**:
+```bash
+sqlite3 /var/lib/sdcard-manager/state/sdcard-manager.db \
+  "UPDATE settings SET value='true' WHERE key='sync_auto_configure_unknown'"
+```
+
+### Label Generation
+
+Labels are cryptographically random and collision-resistant:
+
+```go
+func GenerateCardLabel(uuid string) string {
+    // Use first 8 chars of UUID
+    uuidPrefix := uuid[:8]
+
+    // Generate 4-character random string
+    const charset = "abcdefghijklmnopqrstuvwxyz0123456789"
+    randomBytes := make([]byte, 4)
+    rand.Read(randomBytes)
+
+    var randomStr strings.Builder
+    for _, b := range randomBytes {
+        randomStr.WriteByte(charset[int(b)%len(charset)])
+    }
+
+    return fmt.Sprintf("CAMERA-%s-%s", randomStr.String(), uuidPrefix)
+}
+```
+
+### Behavior Examples
+
+**Auto-configure + Auto-sync known enabled**:
+1. Insert unknown card
+2. Label generated: `CAMERA-j3m8-5a7e1d9f`
+3. `.card-label.txt` created
+4. Database updated
+5. Files automatically synced
+6. Next insertion: recognized as known card
+
+**Auto-configure enabled, Auto-sync disabled**:
+1. Insert unknown card
+2. Label generated and saved
+3. Card configured but not synced
+4. Display shows: "Card detected: CAMERA-j3m8-5a7e1d9f"
+5. Wait for manual sync (future feature)
+
+### When to Use
+
+**Use auto-configuration when**:
+- You have many SD cards to label
+- Cards are used infrequently (don't remember which is which)
+- You don't care about human-readable labels
+- You want zero manual setup
+
+**Don't use auto-configuration when**:
+- You need specific labels (e.g., "NorthField-Cam1")
+- You want meaningful organization
+- Multiple people access files (human-readable labels help)
+- You're replacing a failed card (want to keep old label)
+
+### Relabeling Auto-Configured Cards
+
+Auto-generated labels can be changed later:
+
+**Method 1**: Update label file on card
+```bash
+cd /media/sdcard
+echo "TrailCam-North" > .card-label.txt
+# Remove and reinsert card
+```
+
+**Method 2**: Update database directly
+```bash
+sqlite3 /var/lib/sdcard-manager/state/sdcard-manager.db \
+  "UPDATE cards SET label='TrailCam-North' WHERE uuid='5a7e1d9f-...'"
+```
+
+**Impact**: Files already synced remain under old label. New files use new label.
+
+### Verification
+
+After auto-configuration, verify the setup:
+
+```bash
+# Check label file was created
+cd /media/sdcard
+cat .card-label.txt
+# Should show: CAMERA-{random}-{uuid}
+
+# Check database entry
+sqlite3 /var/lib/sdcard-manager/state/sdcard-manager.db \
+  "SELECT label, uuid FROM cards ORDER BY created_at DESC LIMIT 1"
+
+# Check logs
+journalctl -u sdcard-manager -n 20 | grep "configured successfully"
+```
+
 ## Replacing Cards
 
 ### Failed Card

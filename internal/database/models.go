@@ -77,14 +77,15 @@ type Stat struct {
 // GetCardByUUID retrieves a card by its UUID
 func (db *DB) GetCardByUUID(uuid string) (*Card, error) {
 	card := &Card{}
-	var lastSeen sql.NullTime
+	var lastSeenStr sql.NullString
+	var addedDateStr string
 
 	err := db.QueryRow(`
 		SELECT id, uuid, label, added_date, last_seen, times_used,
 		       total_files_copied, total_bytes_copied, notes
 		FROM cards WHERE uuid = ?
 	`, uuid).Scan(
-		&card.ID, &card.UUID, &card.Label, &card.AddedDate, &lastSeen,
+		&card.ID, &card.UUID, &card.Label, &addedDateStr, &lastSeenStr,
 		&card.TimesUsed, &card.TotalFilesCopied, &card.TotalBytesCopied, &card.Notes,
 	)
 
@@ -95,8 +96,44 @@ func (db *DB) GetCardByUUID(uuid string) (*Card, error) {
 		return nil, fmt.Errorf("failed to get card by UUID: %w", err)
 	}
 
-	if lastSeen.Valid {
-		card.LastSeen = &lastSeen.Time
+	// Parse added_date string into time.Time
+	// Try multiple formats to handle different SQLite timestamp formats
+	var addedDate time.Time
+	formats := []string{
+		"2006-01-02 15:04:05.999999999-07:00", // With microseconds and timezone
+		"2006-01-02 15:04:05.999999999",       // With microseconds, no timezone
+		"2006-01-02 15:04:05",                 // Basic format
+	}
+
+	parsed := false
+	for _, format := range formats {
+		if t, err := time.Parse(format, addedDateStr); err == nil {
+			addedDate = t
+			parsed = true
+			break
+		}
+	}
+
+	if !parsed {
+		return nil, fmt.Errorf("failed to parse added_date '%s': none of the expected formats matched", addedDateStr)
+	}
+	card.AddedDate = addedDate
+
+	// Parse last_seen if it's not NULL
+	if lastSeenStr.Valid {
+		var lastSeenTime time.Time
+		parsed := false
+		for _, format := range formats {
+			if t, err := time.Parse(format, lastSeenStr.String); err == nil {
+				lastSeenTime = t
+				parsed = true
+				break
+			}
+		}
+		if !parsed {
+			return nil, fmt.Errorf("failed to parse last_seen '%s': none of the expected formats matched", lastSeenStr.String)
+		}
+		card.LastSeen = &lastSeenTime
 	}
 
 	return card, nil
@@ -105,14 +142,15 @@ func (db *DB) GetCardByUUID(uuid string) (*Card, error) {
 // GetCardByLabel retrieves a card by its label
 func (db *DB) GetCardByLabel(label string) (*Card, error) {
 	card := &Card{}
-	var lastSeen sql.NullTime
+	var lastSeenStr sql.NullString
+	var addedDateStr string
 
 	err := db.QueryRow(`
 		SELECT id, uuid, label, added_date, last_seen, times_used,
 		       total_files_copied, total_bytes_copied, notes
 		FROM cards WHERE label = ?
 	`, label).Scan(
-		&card.ID, &card.UUID, &card.Label, &card.AddedDate, &lastSeen,
+		&card.ID, &card.UUID, &card.Label, &addedDateStr, &lastSeenStr,
 		&card.TimesUsed, &card.TotalFilesCopied, &card.TotalBytesCopied, &card.Notes,
 	)
 
@@ -123,8 +161,44 @@ func (db *DB) GetCardByLabel(label string) (*Card, error) {
 		return nil, fmt.Errorf("failed to get card by label: %w", err)
 	}
 
-	if lastSeen.Valid {
-		card.LastSeen = &lastSeen.Time
+	// Parse added_date string into time.Time
+	// Try multiple formats to handle different SQLite timestamp formats
+	var addedDate time.Time
+	formats := []string{
+		"2006-01-02 15:04:05.999999999-07:00", // With microseconds and timezone
+		"2006-01-02 15:04:05.999999999",       // With microseconds, no timezone
+		"2006-01-02 15:04:05",                 // Basic format
+	}
+
+	parsed := false
+	for _, format := range formats {
+		if t, err := time.Parse(format, addedDateStr); err == nil {
+			addedDate = t
+			parsed = true
+			break
+		}
+	}
+
+	if !parsed {
+		return nil, fmt.Errorf("failed to parse added_date '%s': none of the expected formats matched", addedDateStr)
+	}
+	card.AddedDate = addedDate
+
+	// Parse last_seen if it's not NULL
+	if lastSeenStr.Valid {
+		var lastSeenTime time.Time
+		parsed := false
+		for _, format := range formats {
+			if t, err := time.Parse(format, lastSeenStr.String); err == nil {
+				lastSeenTime = t
+				parsed = true
+				break
+			}
+		}
+		if !parsed {
+			return nil, fmt.Errorf("failed to parse last_seen '%s': none of the expected formats matched", lastSeenStr.String)
+		}
+		card.LastSeen = &lastSeenTime
 	}
 
 	return card, nil
@@ -236,20 +310,43 @@ func (db *DB) GetIncompleteTransfers() ([]*Transfer, error) {
 	}
 	defer rows.Close()
 
+	// Timestamp formats to try when parsing
+	formats := []string{
+		"2006-01-02 15:04:05.999999999-07:00", // With microseconds and timezone
+		"2006-01-02 15:04:05.999999999",       // With microseconds, no timezone
+		"2006-01-02 15:04:05",                 // Basic format
+	}
+
 	var transfers []*Transfer
 	for rows.Next() {
 		t := &Transfer{}
 		var nasPath sql.NullString
 		var errorMsg sql.NullString
+		var startedAtStr string
 
 		err := rows.Scan(
-			&t.ID, &t.CardID, &t.StartedAt, &t.Phase, &t.TotalFiles,
+			&t.ID, &t.CardID, &startedAtStr, &t.Phase, &t.TotalFiles,
 			&t.FilesCopied, &t.BytesTotal, &t.BytesCopied, &t.SSDPath,
 			&nasPath, &errorMsg,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("failed to scan transfer row: %w", err)
 		}
+
+		// Parse started_at string into time.Time
+		var startedAt time.Time
+		parsed := false
+		for _, format := range formats {
+			if parsedTime, err := time.Parse(format, startedAtStr); err == nil {
+				startedAt = parsedTime
+				parsed = true
+				break
+			}
+		}
+		if !parsed {
+			return nil, fmt.Errorf("failed to parse started_at '%s': none of the expected formats matched", startedAtStr)
+		}
+		t.StartedAt = startedAt
 
 		if nasPath.Valid {
 			t.NASPath = nasPath.String

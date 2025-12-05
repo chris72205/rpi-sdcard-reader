@@ -4,6 +4,60 @@
 
 File transfers are the core operation of the SD Card Manager. This document details the algorithms, optimizations, and safety mechanisms used during file transfers.
 
+## Automatic Sync
+
+The system supports automatic file transfer based on configurable settings. When a card is inserted, the system checks auto-sync settings to determine whether to start transfer automatically or wait for manual initiation.
+
+### Auto-Sync Behaviors
+
+**Auto-sync known cards** (`sync_auto_known_cards`):
+- **When enabled**: Known cards automatically begin transfer SD→SSD→NAS
+- **When disabled**: Card detected but waits for manual sync
+- **Default**: Disabled
+
+**Auto-sync unknown cards** (`sync_auto_unknown_cards`):
+- **When enabled**: Unknown cards automatically transfer to `/mnt/ssd/UNKNOWN-{UUID}/`
+- **When disabled**: Unknown cards displayed but not synced
+- **Default**: Disabled
+
+**Auto-configure unknown cards** (`sync_auto_configure_unknown`):
+- **When enabled**:
+  - Generates label: `CAMERA-{random}-{uuid[:8]}`
+  - Creates `.card-label.txt` on SD card
+  - Adds UUID→label mapping to database
+  - Card becomes "known"
+  - If "Auto-sync known cards" enabled: proceeds with sync
+  - If "Auto-sync known cards" disabled: waits for manual sync
+- **When disabled**: Unknown cards remain unconfigured
+- **Default**: Disabled
+
+### Workflow Examples
+
+**All settings enabled**:
+1. Unknown card inserted
+2. Auto-configured with generated label
+3. Automatically synced SD→SSD→NAS
+
+**Auto-configure + Auto-sync known disabled**:
+1. Unknown card inserted
+2. Auto-configured with generated label
+3. Waits for manual sync (future button press)
+
+**Only Auto-sync unknown enabled**:
+1. Unknown card inserted
+2. Files synced to `/mnt/ssd/UNKNOWN-{UUID}/`
+3. Card remains unknown in database
+
+### Configuration
+
+Settings managed via e-Paper display:
+1. Press Settings button
+2. Select "Synchronization"
+3. Toggle checkboxes with Select button
+4. Press Back to save
+
+Settings persisted in SQLite database (`settings` table).
+
 ## Transfer Workflow
 
 ### Complete Transfer Pipeline
@@ -90,14 +144,16 @@ func (e *Engine) copySDToSSD(ctx context.Context, ts *TransferState) error {
 
 **Destination** (SSD):
 ```
-/mnt/ssd/TrailCam-1/2025-12-03/
+/mnt/ssd/TrailCam-1/2025-12-03-1733404800/
 ├── DCIM/
 │   ├── IMG_0001.JPG
 │   ├── IMG_0002.JPG
 │   └── VIDEO_0001.MP4
 ```
 
-**Note**: `.card-label.txt` is NOT copied (metadata file).
+**Note**:
+- `.card-label.txt` is NOT copied (metadata file)
+- Directory name includes unix timestamp suffix to ensure uniqueness when the same card is used multiple times per day
 
 ## SSD → NAS Transfer
 
@@ -294,40 +350,95 @@ func (e *Engine) verifyNASFiles(ctx context.Context, ts *TransferState) error {
 
 ## Deletion
 
-### Safe Deletion Algorithm
+### File Deletion Strategy
+
+**Image files only** - The system deletes only image and video files from SD cards after successful SSD copy, preserving camera-specific files:
+
+**Deleted formats**:
+- Images: JPG, JPEG, RAW, CR2, CR3, NEF, ARW, DNG, ORF, RW2, PEF, RAF
+- Videos: MP4, MOV, AVI, MTS
+
+**Preserved files**:
+- `.card-label.txt` (card identification)
+- Camera configuration files
+- Firmware files
+- Hidden system files
+- Camera-specific directories
+
+This ensures SD cards can be reused immediately while maintaining camera settings.
+
+### Implementation
 
 ```go
-func (e *Engine) deleteFromSD(ctx context.Context, ts *TransferState) error {
-    // Final safety checks
-    if !e.preDeleteionChecks(ts) {
-        return fmt.Errorf("pre-deletion checks failed")
+func (e *Engine) deleteFromSD(ctx context.Context, transfer *database.Transfer,
+    files []*database.File) error {
+
+    if len(files) == 0 {
+        return nil
     }
 
-    // Delete each file
-    for i, file := range ts.Files {
-        if file.Deleted {
-            continue
-        }
+    // Extract SD card mount point from first file
+    firstFile := files[0]
+    parts := strings.Split(firstFile.SourcePath, string(filepath.Separator))
+    sdCardRoot := filepath.Join("/", parts[1], parts[2], parts[3])
 
-        // Verify NAS file still exists
-        if _, err := os.Stat(file.NASPath); err != nil {
-            return fmt.Errorf("NAS file disappeared: %s", file.NASPath)
-        }
+    e.logger.Info("Deleting image files from SD card",
+        zap.String("root", sdCardRoot))
 
-        // Delete from SD
-        if err := os.Remove(file.SourcePath); err != nil {
-            // Log but continue
-            e.logger.Error("Failed to delete file",
-                zap.String("file", file.SourcePath),
-                zap.Error(err))
-        }
+    // Delete only image files, preserve camera-specific files
+    deletedCount, err := e.copier.DeleteImageFiles(sdCardRoot)
+    if err != nil {
+        return fmt.Errorf("failed to delete image files: %w", err)
+    }
 
-        // Mark deleted
-        ts.Files[i].Deleted = true
-        ts.Save() // Save after EACH deletion
+    e.logger.Info("Image files deleted from SD card",
+        zap.Int("count", deletedCount),
+        zap.String("root", sdCardRoot))
+
+    // Mark all files as deleted in database
+    for _, file := range files {
+        if !file.DeletedFromSD {
+            if err := e.stateMgr.MarkFileDeletedFromSD(file.ID); err != nil {
+                return fmt.Errorf("failed to mark file deleted: %w", err)
+            }
+        }
+    }
+
+    // Update phase
+    if err := e.stateMgr.UpdateTransferPhase(transfer.ID, "deleting_complete"); err != nil {
+        return err
     }
 
     return nil
+}
+```
+
+### Image File Detection
+
+```go
+var ImageFileExtensions = []string{
+    ".jpg", ".jpeg", ".JPG", ".JPEG",
+    ".raw", ".RAW",
+    ".cr2", ".CR2", ".cr3", ".CR3",  // Canon
+    ".nef", ".NEF",                   // Nikon
+    ".arw", ".ARW",                   // Sony
+    ".dng", ".DNG",                   // Adobe/generic
+    ".orf", ".ORF",                   // Olympus
+    ".rw2", ".RW2",                   // Panasonic
+    ".pef", ".PEF",                   // Pentax
+    ".raf", ".RAF",                   // Fujifilm
+    ".mp4", ".MP4", ".mov", ".MOV",  // Video
+    ".avi", ".AVI", ".mts", ".MTS",  // Video
+}
+
+func IsImageFile(path string) bool {
+    ext := filepath.Ext(path)
+    for _, imgExt := range ImageFileExtensions {
+        if ext == imgExt {
+            return true
+        }
+    }
+    return false
 }
 ```
 

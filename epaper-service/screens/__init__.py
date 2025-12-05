@@ -13,6 +13,10 @@ from .selection_menu_screen import SelectionMenuScreen
 from .display_time_screen import DisplayTimeScreen
 from .checkbox_menu_screen import CheckboxMenuScreen
 from .sync_settings_screen import SyncSettingsScreen
+from .known_card_syncing_screen import KnownCardSyncingScreen
+from .known_card_idle_screen import KnownCardIdleScreen
+from .unknown_card_screen import UnknownCardScreen
+from .reset_confirm_screen import ResetConfirmScreen
 
 __all__ = [
     'BaseScreen',
@@ -27,4 +31,8 @@ __all__ = [
     'DisplayTimeScreen',
     'CheckboxMenuScreen',
     'SyncSettingsScreen',
+    'KnownCardSyncingScreen',
+    'KnownCardIdleScreen',
+    'UnknownCardScreen',
+    'ResetConfirmScreen',
 ]

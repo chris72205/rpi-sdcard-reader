@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"crypto/rand"
 	"fmt"
 	"os"
 	"os/exec"
@@ -15,7 +16,9 @@ type CardInfo struct {
 	Label      string
 	UUID       string
 	MountPoint string
-	Source     string // "file", "mapping", or "unknown"
+	Source     string  // "file", "mapping", or "unknown"
+	TotalGB    float64 // Total space in GB (0 if not calculated)
+	UsedGB     float64 // Used space in GB (0 if not calculated)
 }
 
 // Identifier handles SD card identification
@@ -141,4 +144,45 @@ func CreateLabelFile(mountPoint, labelFileName, label string) error {
 	}
 
 	return nil
+}
+
+// GenerateCardLabel generates a unique label for an unknown card
+// Format: CAMERA-{random}-{uuid[:8]}
+func GenerateCardLabel(uuid string) string {
+	// Use first 8 chars of UUID
+	uuidPrefix := uuid
+	if len(uuid) > 8 {
+		uuidPrefix = uuid[:8]
+	}
+
+	// Generate 4-character random string (lowercase alphanumeric)
+	const charset = "abcdefghijklmnopqrstuvwxyz0123456789"
+	randomBytes := make([]byte, 4)
+	if _, err := rand.Read(randomBytes); err != nil {
+		// Fallback to timestamp-based random if crypto/rand fails
+		randomBytes = []byte{0x61, 0x62, 0x63, 0x64} // "abcd"
+	}
+
+	var randomStr strings.Builder
+	for _, b := range randomBytes {
+		randomStr.WriteByte(charset[int(b)%len(charset)])
+	}
+
+	return fmt.Sprintf("CAMERA-%s-%s", randomStr.String(), uuidPrefix)
+}
+
+// ConfigureUnknownCard configures an unknown card by creating label file and adding to database
+func (id *Identifier) ConfigureUnknownCard(mountPoint, uuid string) (string, error) {
+	// Generate unique label
+	label := GenerateCardLabel(uuid)
+
+	// Create label file on SD card
+	if err := CreateLabelFile(mountPoint, id.labelFileName, label); err != nil {
+		return "", fmt.Errorf("failed to create label file: %w", err)
+	}
+
+	// Card info will be added to database when ProcessCard is called
+	// (via GetOrCreateCard in state manager)
+
+	return label, nil
 }

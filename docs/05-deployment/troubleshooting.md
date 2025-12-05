@@ -641,6 +641,32 @@ app:
 sudo systemctl restart sdcard-manager
 ```
 
+### Check Log Disk Usage
+
+All logs are stored in systemd journald with automatic size-based rotation:
+
+```bash
+# Check current log disk usage (max 500MB configured)
+journalctl --disk-usage
+
+# View journald configuration
+cat /etc/systemd/journald.conf.d/sdcard-manager.conf
+
+# View recent logs
+journalctl -u sdcard-manager -u epaper-display -n 100
+
+# Follow logs in real-time
+journalctl -u sdcard-manager -u epaper-display -f
+
+# Logs since boot
+journalctl -u sdcard-manager -b
+
+# Search for errors
+journalctl -u sdcard-manager | grep -i error
+```
+
+**Note**: Logs are kept as long as space permits (no time-based deletion), with a 500MB size limit that auto-rotates when reached.
+
 ### Collect Diagnostic Information
 
 ```bash

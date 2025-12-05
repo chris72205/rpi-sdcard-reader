@@ -26,6 +26,9 @@ type UnknownCardInfo struct {
 // UnknownCardCallback is called when unknown card state changes
 type UnknownCardCallback func()
 
+// MountRemovedCallback is called when a mount point is removed (passes mount point)
+type MountRemovedCallback func(mountPoint string)
+
 // Monitor watches for new SD cards being mounted
 type Monitor struct {
 	baseDir            string
@@ -39,6 +42,7 @@ type Monitor struct {
 	unknownCard        *UnknownCardInfo       // Currently mounted unknown card
 	unknownCardMu      sync.RWMutex           // Protects unknownCard access
 	onUnknownCardChange UnknownCardCallback   // Callback for unknown card state changes
+	onMountRemoved      MountRemovedCallback  // Callback for any mount removal
 }
 
 // NewMonitor creates a new storage monitor
@@ -77,6 +81,13 @@ func (m *Monitor) GetUnknownCardInfo() *UnknownCardInfo {
 	// Return a copy to avoid race conditions
 	info := *m.unknownCard
 	return &info
+}
+
+// ClearUnknownCard clears the unknown card state (when card is configured or removed)
+func (m *Monitor) ClearUnknownCard() {
+	m.unknownCardMu.Lock()
+	defer m.unknownCardMu.Unlock()
+	m.unknownCard = nil
 }
 
 // EjectUnknownCard safely unmounts and removes the current unknown card
@@ -120,9 +131,35 @@ func (m *Monitor) EjectUnknownCard() error {
 	return nil
 }
 
+// EjectKnownCard unmounts and ejects a known card by mount point
+func (m *Monitor) EjectKnownCard(mountPoint string) error {
+	m.logger.Info("Ejecting known card via user request",
+		zap.String("mount_point", mountPoint))
+
+	// Perform lazy unmount
+	if err := m.lazyUnmount(mountPoint); err != nil {
+		m.logger.Error("Failed to eject known card",
+			zap.String("mount_point", mountPoint),
+			zap.Error(err))
+		return fmt.Errorf("failed to eject card: %w", err)
+	}
+
+	// Remove from tracking
+	delete(m.seen, mountPoint)
+
+	m.logger.Info("Known card ejected successfully", zap.String("mount_point", mountPoint))
+
+	return nil
+}
+
 // SetUnknownCardCallback sets the callback to be called when unknown card state changes
 func (m *Monitor) SetUnknownCardCallback(callback UnknownCardCallback) {
 	m.onUnknownCardChange = callback
+}
+
+// SetMountRemovedCallback sets the callback to be called when any mount is removed
+func (m *Monitor) SetMountRemovedCallback(callback MountRemovedCallback) {
+	m.onMountRemoved = callback
 }
 
 // Watch starts watching for new SD cards using event-driven monitoring
@@ -232,6 +269,18 @@ func (m *Monitor) scan() error {
 		// Mark as seen
 		m.seen[mountPoint] = true
 
+		// Get disk space information (same as unknown cards)
+		spaceInfo, spaceErr := GetDiskSpace(mountPoint)
+		if spaceErr != nil {
+			m.logger.Warn("Could not get space info for known card (will show as unavailable)",
+				zap.String("label", cardInfo.Label),
+				zap.Error(spaceErr))
+			// Leave TotalGB and UsedGB as 0 (default values)
+		} else {
+			cardInfo.TotalGB = float64(spaceInfo.Total) / (1024 * 1024 * 1024)
+			cardInfo.UsedGB = float64(spaceInfo.Used) / (1024 * 1024 * 1024)
+		}
+
 		m.logger.Info("New SD card detected",
 			zap.String("label", cardInfo.Label),
 			zap.String("uuid", cardInfo.UUID),
@@ -326,6 +375,11 @@ func (m *Monitor) validateTrackedMounts() {
 			// Trigger callback for display update (outside mutex)
 			if unknownCardRemoved && m.onUnknownCardChange != nil {
 				m.onUnknownCardChange()
+			}
+
+			// Trigger mount removed callback for any card (known or unknown)
+			if m.onMountRemoved != nil {
+				m.onMountRemoved(mountPoint)
 			}
 		}
 	}
@@ -512,6 +566,18 @@ func (m *Monitor) processFoundDirectory(mountPoint string) {
 		}
 
 		return
+	}
+
+	// Get disk space information (same as unknown cards)
+	spaceInfo, spaceErr := GetDiskSpace(mountPoint)
+	if spaceErr != nil {
+		m.logger.Warn("Could not get space info for known card (will show as unavailable)",
+			zap.String("label", cardInfo.Label),
+			zap.Error(spaceErr))
+		// Leave TotalGB and UsedGB as 0 (default values)
+	} else {
+		cardInfo.TotalGB = float64(spaceInfo.Total) / (1024 * 1024 * 1024)
+		cardInfo.UsedGB = float64(spaceInfo.Used) / (1024 * 1024 * 1024)
 	}
 
 	m.logger.Info("New SD card detected",

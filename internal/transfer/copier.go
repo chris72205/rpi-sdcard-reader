@@ -124,3 +124,70 @@ func (c *Copier) DeleteFile(path string) error {
 
 	return nil
 }
+
+// ImageFileExtensions defines file extensions to delete from SD cards
+var ImageFileExtensions = []string{
+	".jpg", ".jpeg", ".JPG", ".JPEG",
+	".raw", ".RAW",
+	".cr2", ".CR2", ".cr3", ".CR3", // Canon
+	".nef", ".NEF",                  // Nikon
+	".arw", ".ARW",                  // Sony
+	".dng", ".DNG",                  // Adobe/generic
+	".orf", ".ORF",                  // Olympus
+	".rw2", ".RW2",                  // Panasonic
+	".pef", ".PEF",                  // Pentax
+	".raf", ".RAF",                  // Fujifilm
+	".mp4", ".MP4", ".mov", ".MOV", // Video
+	".avi", ".AVI", ".mts", ".MTS", // Video
+}
+
+// IsImageFile returns true if the file extension matches known image/video formats
+func IsImageFile(path string) bool {
+	ext := filepath.Ext(path)
+	for _, imgExt := range ImageFileExtensions {
+		if ext == imgExt {
+			return true
+		}
+	}
+	return false
+}
+
+// DeleteImageFiles recursively deletes only image/video files from a directory
+// Preserves camera-specific files (config, firmware, hidden files, etc.)
+func (c *Copier) DeleteImageFiles(rootPath string) (int, error) {
+	deletedCount := 0
+
+	err := filepath.Walk(rootPath, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+
+		// Skip directories
+		if info.IsDir() {
+			return nil
+		}
+
+		// Only delete image files
+		if IsImageFile(path) {
+			if err := os.Remove(path); err != nil {
+				c.logger.Warn("Failed to delete image file",
+					zap.String("path", path),
+					zap.Error(err))
+				// Continue with other files
+				return nil
+			}
+			deletedCount++
+			c.logger.Debug("Deleted image file", zap.String("path", path))
+		} else {
+			c.logger.Debug("Preserved non-image file", zap.String("path", path))
+		}
+
+		return nil
+	})
+
+	if err != nil {
+		return deletedCount, fmt.Errorf("failed to walk directory: %w", err)
+	}
+
+	return deletedCount, nil
+}

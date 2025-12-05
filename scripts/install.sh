@@ -94,6 +94,30 @@ chown -R root:root /opt/rpi-sdcard-reader
 
 log_success "Directory structure created"
 
+# ===== Configure journald for Log Management =====
+log_info "Configuring journald size limits..."
+
+mkdir -p /etc/systemd/journald.conf.d
+
+cat > /etc/systemd/journald.conf.d/sdcard-manager.conf << 'EOF'
+[Journal]
+# Limit total journal size to 500MB
+SystemMaxUse=500M
+
+# Individual log file size limit
+SystemMaxFileSize=50M
+
+# Sync interval for safety
+SyncIntervalSec=30s
+
+# No syslog forwarding
+ForwardToSyslog=no
+EOF
+
+# Restart journald to apply changes
+systemctl restart systemd-journald
+log_success "journald configured with size limits (500MB max, no time-based retention)"
+
 # ===== Build Go Application =====
 log_info "Building Go application..."
 

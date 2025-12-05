@@ -23,7 +23,11 @@ from typing import Optional
 
 from display_renderer import DisplayRenderer, ScreenMode
 from button_handler import ButtonHandler
-from screens import ScreenNavigator, HomeScreen, SettingsScreen, DisplayTimeScreen, SyncSettingsScreen
+from screens import (
+    ScreenNavigator, HomeScreen, SettingsScreen, DisplayTimeScreen,
+    SyncSettingsScreen, KnownCardSyncingScreen, KnownCardIdleScreen,
+    UnknownCardScreen, ResetConfirmScreen
+)
 from protocol import MessageType, ButtonEvent, Command, Response, ErrorMessage
 from time_formatter import TimeFormatter
 
@@ -32,8 +36,7 @@ logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
     handlers=[
-        logging.StreamHandler(),
-        logging.FileHandler('/var/log/sdcard-manager/epaper-display.log')
+        logging.StreamHandler()
     ]
 )
 logger = logging.getLogger(__name__)
@@ -94,6 +97,12 @@ class EPaperServer:
         self.navigator.register_screen('settings', SettingsScreen)
         self.navigator.register_screen('display_time', DisplayTimeScreen)
         self.navigator.register_screen('sync_settings', SyncSettingsScreen)
+        self.navigator.register_screen('reset_confirm', ResetConfirmScreen)
+
+        # SD card status screens
+        self.navigator.register_screen('known_card_syncing', KnownCardSyncingScreen)
+        self.navigator.register_screen('known_card_idle', KnownCardIdleScreen)
+        self.navigator.register_screen('unknown_card', UnknownCardScreen)
 
         # Start with home screen (requires pending_update to be defined first)
         self.navigator.push_screen('home')
@@ -300,18 +309,7 @@ class EPaperServer:
             # Update state from message data
             data = msg.get('data', {})
 
-            # Check if we're on home screen
-            current_screen = self.navigator.get_current_screen()
-            from screens import HomeScreen
-            on_home = isinstance(current_screen, HomeScreen)
-
-            if not on_home:
-                # Buffer the update instead of rendering (we're on settings or sub-menu)
-                self.pending_update = data.copy()
-                logger.info(f"Update buffered (not on home screen): {data.get('operation', 'N/A')}")
-                return
-
-            # Update state and render (only if on home screen)
+            # Always update state (don't buffer) so card screens can detect state changes
             # Update fields if provided
             if 'time' in data:
                 self.state['time'] = data['time']
@@ -341,6 +339,9 @@ class EPaperServer:
             if 'unknown_card' in data:
                 self.state['unknown_card'] = data['unknown_card']
 
+            if 'known_card' in data:
+                self.state['known_card'] = data['known_card']
+
             # Update display_time_format if provided
             if 'display_time_format' in data:
                 old_format = self.state.get('display_time_format')
@@ -359,6 +360,9 @@ class EPaperServer:
             # Update system info
             self.update_system_info()
 
+            # Handle auto-navigation based on card state
+            self.handle_card_state_navigation()
+
             # Only render if on home screen (other screens manage their own rendering)
             from screens import HomeScreen
             current_screen = self.navigator.get_current_screen()
@@ -375,6 +379,41 @@ class EPaperServer:
         except Exception as e:
             logger.error(f"Error processing message: {e}", exc_info=True)
 
+    def handle_card_state_navigation(self):
+        """Handle automatic navigation based on card state changes"""
+        # Check for card state changes
+        known_card = self.state.get('known_card')
+        unknown_card = self.state.get('unknown_card')
+        operation = self.state.get('operation', 'Idle')
+
+        current_screen = self.navigator.get_current_screen()
+
+        # Known card syncing - show syncing screen during active operations
+        # Match the actual operation strings sent by Go service
+        syncing_operations = ['Copying files', 'Syncing to NAS', 'Cleaning SD card', 'Waiting for network', 'Processing']
+        if known_card and operation in syncing_operations:
+            if not isinstance(current_screen, KnownCardSyncingScreen):
+                logger.info(f"Auto-navigating to known_card_syncing screen (operation: {operation})")
+                self.navigator.push_screen('known_card_syncing')
+
+        # Known card idle - show idle screen when card is present but not syncing
+        elif known_card and operation in ['Idle', 'Complete']:
+            if not isinstance(current_screen, KnownCardIdleScreen):
+                logger.info(f"Auto-navigating to known_card_idle screen (operation: {operation})")
+                self.navigator.push_screen('known_card_idle')
+
+        # Unknown card - show unknown card screen
+        elif unknown_card:
+            if not isinstance(current_screen, UnknownCardScreen):
+                logger.info("Auto-navigating to unknown_card screen")
+                self.navigator.push_screen('unknown_card')
+
+        # No card - return to home if we're on a card screen
+        elif not known_card and not unknown_card:
+            if isinstance(current_screen, (KnownCardSyncingScreen, KnownCardIdleScreen, UnknownCardScreen)):
+                logger.info(f"No card detected, returning to home from {type(current_screen).__name__}")
+                self.navigator.pop_screen()
+
     def shutdown(self):
         """Graceful shutdown"""
         logger.info("Shutting down...")
@@ -383,9 +422,6 @@ class EPaperServer:
 
 def main():
     """Main entry point"""
-    # Ensure log directory exists
-    os.makedirs('/var/log/sdcard-manager', exist_ok=True)
-
     logger.info("Starting E-Paper Display Service")
     logger.info(f"Python version: {sys.version}")
 

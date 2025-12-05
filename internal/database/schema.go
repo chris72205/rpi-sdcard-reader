@@ -249,6 +249,37 @@ func (db *DB) initializeDefaultSettings(tx *sql.Tx) error {
 	}
 	// else: setting already exists, preserve it
 
+	// Auto-sync settings (default to false for safety)
+	defaultSettings := []struct {
+		key         string
+		value       string
+		description string
+	}{
+		{"sync_auto_known_cards", "false", "Automatically sync known SD cards when inserted"},
+		{"sync_auto_unknown_cards", "false", "Automatically sync unknown SD cards to UUID-based folder"},
+		{"sync_auto_configure_unknown", "false", "Automatically configure unknown cards with generated label"},
+	}
+
+	for _, setting := range defaultSettings {
+		var existingValue string
+		err := tx.QueryRow("SELECT value FROM settings WHERE key = ?", setting.key).Scan(&existingValue)
+
+		if err == sql.ErrNoRows {
+			// Setting doesn't exist, insert default
+			_, err = tx.Exec(`
+				INSERT INTO settings (key, value, type, updated_at, description)
+				VALUES (?, ?, 'boolean', datetime('now'), ?)
+			`, setting.key, setting.value, setting.description)
+
+			if err != nil {
+				return fmt.Errorf("failed to insert default %s setting: %w", setting.key, err)
+			}
+		} else if err != nil {
+			return fmt.Errorf("failed to check for existing %s: %w", setting.key, err)
+		}
+		// else: setting already exists, preserve it
+	}
+
 	return nil
 }
 
