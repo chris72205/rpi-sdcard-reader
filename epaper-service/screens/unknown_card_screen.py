@@ -42,10 +42,11 @@ class UnknownCardScreen(BaseScreen):
         self.navigator.mark_render_needed()
 
     def _sync_unknown(self):
-        """Handle sync unknown button press (placeholder)"""
-        logger.info("Sync unknown button pressed (placeholder - not implemented)")
-        # TODO: Send command to sync unknown card
-        # self.navigator.server.send_command("sync_unknown_card")
+        """Handle sync unknown button press"""
+        logger.info("Sync unknown button pressed - sending manual sync command to Go service")
+        self.navigator.server.send_command("manual_sync_unknown")
+        self.navigator.server.state['operation_detail'] = "Starting sync..."
+        self.navigator.mark_render_needed()
 
     def _mark_known(self):
         """Handle mark known button press (placeholder)"""
