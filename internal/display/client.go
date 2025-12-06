@@ -164,12 +164,21 @@ func (c *Client) SendUpdate(operation, detail string, progress *state.TransferPr
 		ssdSpace = 0
 	}
 
+	// Get system (root partition) space
+	systemSpace, err := storage.GetFreeSpaceGB("/")
+	if err != nil {
+		c.logger.Warn("Failed to get system space", zap.Error(err))
+		systemSpace = 0
+	}
+	c.logger.Debug("System space calculated", zap.Float64("system_space_gb", systemSpace))
+
 	// Build message data
 	data := map[string]interface{}{
 		"time":             now.Format("15:04:05"),
 		"operation":        operation,
 		"operation_detail": detail,
 		"ssd_space_gb":     ssdSpace,
+		"system_space_gb":  systemSpace,
 		"ip_address":       netState.IPAddress,
 		"network_status":   network.FormatState(netState),
 		"errors":           []string{},
@@ -249,7 +258,9 @@ func (c *Client) sendMessage(msg DisplayMessage) error {
 	}
 
 	c.logger.Debug("Display update sent via ZeroMQ",
-		zap.Duration("elapsed", time.Since(startTime)))
+		zap.Duration("elapsed", time.Since(startTime)),
+		zap.Any("ssd_space_gb", msg.Data["ssd_space_gb"]),
+		zap.Any("system_space_gb", msg.Data["system_space_gb"]))
 
 	return nil
 }

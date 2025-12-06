@@ -326,6 +326,9 @@ class EPaperServer:
             if 'ssd_space_gb' in data:
                 self.state['ssd_space_gb'] = data['ssd_space_gb']
 
+            if 'system_space_gb' in data:
+                self.state['system_space_gb'] = data['system_space_gb']
+
             if 'ip_address' in data:
                 self.state['ip_address'] = data['ip_address']
 

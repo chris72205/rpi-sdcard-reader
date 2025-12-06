@@ -119,15 +119,19 @@ class HomeScreen(BaseScreen):
                 bytes_text = f"{self._format_bytes(prog['bytes_copied'])} / {self._format_bytes(prog['bytes_total'])}"
                 draw.text((60, y), bytes_text, font=font_small, fill=0)
 
-        # --- SSD space (positioned above errors if present, or near bottom) ---
+        # --- Storage space (positioned above errors if present, or near bottom) ---
         # Calculate position: if errors exist, place above them; otherwise near bottom
         if state['errors']:
-            ssd_y = y_end - 28  # Leave room for error message
+            space_y = y_end - 28  # Leave room for error message
         else:
-            ssd_y = y_end - 14  # Near bottom
+            space_y = y_end - 14  # Near bottom
 
-        ssd_text = f"SSD: {state['ssd_space_gb']:.1f} GB free"
-        draw.text((5, ssd_y), ssd_text, font=font_medium, fill=0)
+        # Format both SSD and system space (no decimals for cleaner display)
+        ssd_gb = int(round(state['ssd_space_gb']))
+        system_gb = int(round(state.get('system_space_gb', 0)))
+        logger.info(f"Rendering space - SSD: {state.get('ssd_space_gb')}, System: {state.get('system_space_gb')} (rounded: {system_gb}GB)")
+        space_text = f"Free Space – SSD: {ssd_gb}GB | System: {system_gb}GB"
+        draw.text((5, space_y), space_text, font=font_medium, fill=0)
 
         # --- Errors (if any) ---
         if state['errors']:
