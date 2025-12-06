@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/chris72205/rpi-sdcard-reader/internal/config"
@@ -17,12 +18,14 @@ import (
 
 // Engine orchestrates file transfer operations
 type Engine struct {
-	cfg           *config.Config
-	stateMgr      *state.Manager
-	copier        *Copier
-	logger        *zap.Logger
-	networkReady  bool
-	currentPhase  string
+	cfg                  *config.Config
+	stateMgr             *state.Manager
+	copier               *Copier
+	logger               *zap.Logger
+	networkReady         bool
+	currentPhase         string
+	currentNASTransferID int64
+	nasSyncMutex         sync.RWMutex
 }
 
 // NewEngine creates a new transfer engine
@@ -51,6 +54,14 @@ func (e *Engine) IsTransferring() bool {
 // GetCurrentPhase returns the current transfer phase
 func (e *Engine) GetCurrentPhase() string {
 	return e.currentPhase
+}
+
+// GetCurrentNASTransferID returns the ID of transfer currently syncing to NAS
+// Returns 0 if no NAS sync in progress
+func (e *Engine) GetCurrentNASTransferID() int64 {
+	e.nasSyncMutex.RLock()
+	defer e.nasSyncMutex.RUnlock()
+	return e.currentNASTransferID
 }
 
 // ProcessCard handles a new SD card insertion
@@ -135,34 +146,26 @@ func (e *Engine) ProcessCard(ctx context.Context, cardInfo *storage.CardInfo) er
 		return fmt.Errorf("failed to delete from SD: %w", err)
 	}
 
+	// Mark SD portion complete after deletion
+	if err := e.stateMgr.MarkTransferSDComplete(transfer.ID); err != nil {
+		return fmt.Errorf("failed to mark SD complete: %w", err)
+	}
+
 	e.logger.Info("SD card processing complete - card can be removed",
 		zap.String("label", cardInfo.Label))
 
-	// Phase 3: Wait for network (if not already ready)
-	if !e.networkReady {
-		e.currentPhase = "waiting_network"
-		e.logger.Info("Waiting for safe network to sync to NAS")
-		// This will be handled by the main loop when network becomes available
-		return nil
+	// Start NAS sync in background if network ready, otherwise will resume later
+	if e.networkReady {
+		e.logger.Info("Network ready - starting background NAS sync")
+		go e.syncToNASBackground(context.Background(), transfer.ID, ssdDestPath)
+	} else {
+		e.logger.Info("Network not ready - NAS sync will resume when available")
 	}
 
-	// Phase 4: Copy SSD → NAS
-	e.currentPhase = "ssd_to_nas"
-	if err := e.copyToNAS(ctx, transfer, fileRecords, ssdDestPath); err != nil {
-		e.currentPhase = "error"
-		return fmt.Errorf("failed to copy to NAS: %w", err)
-	}
+	// Set phase to idle so card can be ejected
+	e.currentPhase = "idle"
 
-	// Complete transfer
-	if err := e.stateMgr.CompleteTransfer(transfer.ID, card.ID); err != nil {
-		return fmt.Errorf("failed to complete transfer: %w", err)
-	}
-
-	e.currentPhase = "complete"
-	e.logger.Info("Transfer completed successfully",
-		zap.Int64("transfer_id", transfer.ID),
-		zap.String("label", cardInfo.Label))
-
+	// Return immediately - SD work done, card can be ejected
 	return nil
 }
 
@@ -368,5 +371,98 @@ func (e *Engine) copyToNAS(ctx context.Context, transfer *database.Transfer, fil
 	}
 
 	e.logger.Info("SSD → NAS copy complete", zap.Int("files", len(files)))
+	return nil
+}
+
+// syncToNASBackground performs NAS sync in background goroutine
+// Allows ProcessCard to return immediately while NAS sync continues
+func (e *Engine) syncToNASBackground(ctx context.Context, transferID int64, ssdPath string) {
+	// Track this as current NAS transfer
+	e.nasSyncMutex.Lock()
+	e.currentNASTransferID = transferID
+	e.nasSyncMutex.Unlock()
+
+	defer func() {
+		e.nasSyncMutex.Lock()
+		e.currentNASTransferID = 0
+		e.nasSyncMutex.Unlock()
+	}()
+
+	e.logger.Info("Background NAS sync started", zap.Int64("transfer_id", transferID))
+
+	// Mark NAS sync as started
+	if err := e.stateMgr.MarkTransferNASStarted(transferID); err != nil {
+		e.logger.Error("Failed to mark NAS started", zap.Error(err))
+		return
+	}
+
+	// Get transfer record
+	transfer, err := e.stateMgr.GetTransferByID(transferID)
+	if err != nil {
+		e.logger.Error("Failed to get transfer record",
+			zap.Int64("transfer_id", transferID),
+			zap.Error(err))
+		return
+	}
+
+	// Get files for this transfer
+	files, err := e.stateMgr.GetFilesByTransfer(transferID)
+	if err != nil {
+		e.logger.Error("Failed to get files for NAS sync",
+			zap.Int64("transfer_id", transferID),
+			zap.Error(err))
+		return
+	}
+
+	// Perform NAS sync (copyToNAS already handles resume from partial state)
+	if err := e.copyToNAS(ctx, transfer, files, ssdPath); err != nil {
+		e.logger.Error("Background NAS sync failed",
+			zap.Int64("transfer_id", transferID),
+			zap.Error(err))
+		e.stateMgr.LogError("transfer",
+			fmt.Sprintf("Background NAS sync failed: %v", err),
+			&transferID, &transfer.CardID, "")
+		return
+	}
+
+	// Mark transfer as fully complete
+	if err := e.stateMgr.CompleteTransferFully(transferID, transfer.CardID); err != nil {
+		e.logger.Error("Failed to mark transfer complete",
+			zap.Int64("transfer_id", transferID),
+			zap.Error(err))
+		return
+	}
+
+	e.logger.Info("Background NAS sync completed successfully",
+		zap.Int64("transfer_id", transferID))
+}
+
+// ResumeAwaitingTransfers resumes all transfers waiting for NAS sync
+// Called when network becomes available
+func (e *Engine) ResumeAwaitingTransfers(ctx context.Context) error {
+	transfers, err := e.stateMgr.GetTransfersAwaitingNAS()
+	if err != nil {
+		return fmt.Errorf("failed to get transfers awaiting NAS: %w", err)
+	}
+
+	if len(transfers) == 0 {
+		e.logger.Debug("No transfers awaiting NAS sync")
+		return nil
+	}
+
+	e.logger.Info("Resuming pending NAS syncs", zap.Int("count", len(transfers)))
+
+	// Start each transfer in its own goroutine
+	for _, transfer := range transfers {
+		transferID := transfer.ID
+		ssdPath := transfer.SSDPath
+
+		e.logger.Info("Resuming NAS sync for transfer",
+			zap.Int64("transfer_id", transferID),
+			zap.String("ssd_path", ssdPath))
+
+		go e.syncToNASBackground(ctx, transferID, ssdPath)
+	}
+
 	return nil
 }

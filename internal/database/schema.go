@@ -9,7 +9,7 @@ import (
 
 const (
 	// CurrentSchemaVersion tracks the latest schema version
-	CurrentSchemaVersion = 2
+	CurrentSchemaVersion = 3
 )
 
 // Schema contains all table creation statements
@@ -219,6 +219,85 @@ func (db *DB) migrateSchema(tx *sql.Tx, fromVersion, toVersion int) error {
 			// Initialize default settings
 			if err := db.initializeDefaultSettings(tx); err != nil {
 				return fmt.Errorf("failed to initialize settings in v1->v2 migration: %w", err)
+			}
+		case 2:
+			// Migration from v2 to v3: Add SD/NAS completion tracking fields
+			// Add new columns to transfers table
+			_, err := tx.Exec(`ALTER TABLE transfers ADD COLUMN sd_complete INTEGER DEFAULT 0`)
+			if err != nil {
+				return fmt.Errorf("failed to add sd_complete column: %w", err)
+			}
+
+			_, err = tx.Exec(`ALTER TABLE transfers ADD COLUMN nas_complete INTEGER DEFAULT 0`)
+			if err != nil {
+				return fmt.Errorf("failed to add nas_complete column: %w", err)
+			}
+
+			_, err = tx.Exec(`ALTER TABLE transfers ADD COLUMN sd_completed_at TEXT`)
+			if err != nil {
+				return fmt.Errorf("failed to add sd_completed_at column: %w", err)
+			}
+
+			_, err = tx.Exec(`ALTER TABLE transfers ADD COLUMN nas_started_at TEXT`)
+			if err != nil {
+				return fmt.Errorf("failed to add nas_started_at column: %w", err)
+			}
+
+			// Migrate existing data based on current phase
+			// phase = 'complete' → both flags = 1
+			_, err = tx.Exec(`
+				UPDATE transfers
+				SET sd_complete = 1, nas_complete = 1,
+					sd_completed_at = completed_at,
+					nas_started_at = completed_at
+				WHERE phase = 'complete'
+			`)
+			if err != nil {
+				return fmt.Errorf("failed to migrate complete transfers: %w", err)
+			}
+
+			// phase = 'deleting_complete' or 'waiting_network' → SD done, NAS pending
+			_, err = tx.Exec(`
+				UPDATE transfers
+				SET sd_complete = 1, nas_complete = 0,
+					sd_completed_at = datetime('now')
+				WHERE phase IN ('deleting_complete', 'waiting_network')
+			`)
+			if err != nil {
+				return fmt.Errorf("failed to migrate awaiting transfers: %w", err)
+			}
+
+			// phase = 'ssd_to_nas' → SD done, NAS in progress
+			_, err = tx.Exec(`
+				UPDATE transfers
+				SET sd_complete = 1, nas_complete = 0,
+					sd_completed_at = datetime('now'),
+					nas_started_at = datetime('now')
+				WHERE phase = 'ssd_to_nas'
+			`)
+			if err != nil {
+				return fmt.Errorf("failed to migrate in-progress NAS transfers: %w", err)
+			}
+
+			// All other phases → both false (transfer not yet at SD completion)
+			_, err = tx.Exec(`
+				UPDATE transfers
+				SET sd_complete = 0, nas_complete = 0
+				WHERE phase NOT IN ('complete', 'deleting_complete', 'waiting_network', 'ssd_to_nas')
+			`)
+			if err != nil {
+				return fmt.Errorf("failed to migrate incomplete transfers: %w", err)
+			}
+
+			// Add indexes for efficient queries
+			_, err = tx.Exec(`CREATE INDEX IF NOT EXISTS idx_transfers_sd_complete ON transfers(sd_complete)`)
+			if err != nil {
+				return fmt.Errorf("failed to create sd_complete index: %w", err)
+			}
+
+			_, err = tx.Exec(`CREATE INDEX IF NOT EXISTS idx_transfers_nas_complete ON transfers(nas_complete)`)
+			if err != nil {
+				return fmt.Errorf("failed to create nas_complete index: %w", err)
 			}
 		default:
 			return fmt.Errorf("no migration path defined for version %d", v)

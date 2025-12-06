@@ -21,18 +21,22 @@ type Card struct {
 
 // Transfer represents a file transfer operation
 type Transfer struct {
-	ID           int64
-	CardID       int64
-	StartedAt    time.Time
-	CompletedAt  *time.Time
-	Phase        string
-	TotalFiles   int
-	FilesCopied  int
-	BytesTotal   int64
-	BytesCopied  int64
-	SSDPath      string
-	NASPath      string
-	ErrorMessage string
+	ID              int64
+	CardID          int64
+	StartedAt       time.Time
+	CompletedAt     *time.Time
+	Phase           string
+	TotalFiles      int
+	FilesCopied     int
+	BytesTotal      int64
+	BytesCopied     int64
+	SSDPath         string
+	NASPath         string
+	ErrorMessage    string
+	SDComplete      bool
+	NASComplete     bool
+	SDCompletedAt   *time.Time
+	NASStartedAt    *time.Time
 }
 
 // File represents a single file in a transfer
@@ -296,13 +300,150 @@ func (db *DB) CompleteTransfer(transferID int64) error {
 	return nil
 }
 
+// MarkTransferSDComplete marks the SD portion of a transfer as complete
+func (db *DB) MarkTransferSDComplete(transferID int64) error {
+	_, err := db.Exec(`
+		UPDATE transfers
+		SET sd_complete = 1, sd_completed_at = datetime('now')
+		WHERE id = ?
+	`, transferID)
+
+	if err != nil {
+		return fmt.Errorf("failed to mark transfer SD complete: %w", err)
+	}
+
+	return nil
+}
+
+// MarkTransferNASStarted marks when NAS sync begins for a transfer
+func (db *DB) MarkTransferNASStarted(transferID int64) error {
+	_, err := db.Exec(`
+		UPDATE transfers
+		SET nas_started_at = datetime('now')
+		WHERE id = ?
+	`, transferID)
+
+	if err != nil {
+		return fmt.Errorf("failed to mark transfer NAS started: %w", err)
+	}
+
+	return nil
+}
+
+// MarkTransferNASComplete marks the NAS portion of a transfer as complete
+func (db *DB) MarkTransferNASComplete(transferID int64) error {
+	_, err := db.Exec(`
+		UPDATE transfers
+		SET nas_complete = 1, completed_at = datetime('now'), phase = 'complete'
+		WHERE id = ?
+	`, transferID)
+
+	if err != nil {
+		return fmt.Errorf("failed to mark transfer NAS complete: %w", err)
+	}
+
+	return nil
+}
+
+// GetTransfersAwaitingNAS retrieves all transfers with SD complete but NAS pending
+func (db *DB) GetTransfersAwaitingNAS() ([]*Transfer, error) {
+	rows, err := db.Query(`
+		SELECT id, card_id, started_at, phase, total_files, files_copied,
+		       bytes_total, bytes_copied, ssd_path, nas_path, error_message,
+		       sd_complete, nas_complete, sd_completed_at, nas_started_at
+		FROM transfers
+		WHERE sd_complete = 1 AND nas_complete = 0
+		ORDER BY sd_completed_at ASC
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query transfers awaiting NAS: %w", err)
+	}
+	defer rows.Close()
+
+	// Timestamp formats to try when parsing
+	formats := []string{
+		"2006-01-02 15:04:05.999999999-07:00",
+		"2006-01-02 15:04:05.999999999",
+		"2006-01-02 15:04:05",
+	}
+
+	var transfers []*Transfer
+	for rows.Next() {
+		t := &Transfer{}
+		var nasPath sql.NullString
+		var errorMsg sql.NullString
+		var startedAtStr string
+		var sdComplete int
+		var nasComplete int
+		var sdCompletedAtStr sql.NullString
+		var nasStartedAtStr sql.NullString
+
+		err := rows.Scan(
+			&t.ID, &t.CardID, &startedAtStr, &t.Phase, &t.TotalFiles,
+			&t.FilesCopied, &t.BytesTotal, &t.BytesCopied, &t.SSDPath,
+			&nasPath, &errorMsg,
+			&sdComplete, &nasComplete, &sdCompletedAtStr, &nasStartedAtStr,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("failed to scan transfer row: %w", err)
+		}
+
+		// Parse started_at
+		var startedAt time.Time
+		parsed := false
+		for _, format := range formats {
+			if parsedTime, err := time.Parse(format, startedAtStr); err == nil {
+				startedAt = parsedTime
+				parsed = true
+				break
+			}
+		}
+		if !parsed {
+			return nil, fmt.Errorf("failed to parse started_at '%s'", startedAtStr)
+		}
+		t.StartedAt = startedAt
+
+		if nasPath.Valid {
+			t.NASPath = nasPath.String
+		}
+		if errorMsg.Valid {
+			t.ErrorMessage = errorMsg.String
+		}
+
+		t.SDComplete = sdComplete == 1
+		t.NASComplete = nasComplete == 1
+
+		if sdCompletedAtStr.Valid {
+			for _, format := range formats {
+				if parsedTime, err := time.Parse(format, sdCompletedAtStr.String); err == nil {
+					t.SDCompletedAt = &parsedTime
+					break
+				}
+			}
+		}
+		if nasStartedAtStr.Valid {
+			for _, format := range formats {
+				if parsedTime, err := time.Parse(format, nasStartedAtStr.String); err == nil {
+					t.NASStartedAt = &parsedTime
+					break
+				}
+			}
+		}
+
+		transfers = append(transfers, t)
+	}
+
+	return transfers, nil
+}
+
 // GetIncompleteTransfers retrieves all incomplete transfers
 func (db *DB) GetIncompleteTransfers() ([]*Transfer, error) {
 	rows, err := db.Query(`
 		SELECT id, card_id, started_at, phase, total_files, files_copied,
-		       bytes_total, bytes_copied, ssd_path, nas_path, error_message
+		       bytes_total, bytes_copied, ssd_path, nas_path, error_message,
+		       sd_complete, nas_complete, sd_completed_at, nas_started_at
 		FROM transfers
-		WHERE completed_at IS NULL
+		WHERE nas_complete = 0
 		ORDER BY started_at DESC
 	`)
 	if err != nil {
@@ -323,11 +464,16 @@ func (db *DB) GetIncompleteTransfers() ([]*Transfer, error) {
 		var nasPath sql.NullString
 		var errorMsg sql.NullString
 		var startedAtStr string
+		var sdComplete int
+		var nasComplete int
+		var sdCompletedAtStr sql.NullString
+		var nasStartedAtStr sql.NullString
 
 		err := rows.Scan(
 			&t.ID, &t.CardID, &startedAtStr, &t.Phase, &t.TotalFiles,
 			&t.FilesCopied, &t.BytesTotal, &t.BytesCopied, &t.SSDPath,
 			&nasPath, &errorMsg,
+			&sdComplete, &nasComplete, &sdCompletedAtStr, &nasStartedAtStr,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("failed to scan transfer row: %w", err)
@@ -353,6 +499,28 @@ func (db *DB) GetIncompleteTransfers() ([]*Transfer, error) {
 		}
 		if errorMsg.Valid {
 			t.ErrorMessage = errorMsg.String
+		}
+
+		// Parse boolean flags
+		t.SDComplete = sdComplete == 1
+		t.NASComplete = nasComplete == 1
+
+		// Parse optional timestamps
+		if sdCompletedAtStr.Valid {
+			for _, format := range formats {
+				if parsedTime, err := time.Parse(format, sdCompletedAtStr.String); err == nil {
+					t.SDCompletedAt = &parsedTime
+					break
+				}
+			}
+		}
+		if nasStartedAtStr.Valid {
+			for _, format := range formats {
+				if parsedTime, err := time.Parse(format, nasStartedAtStr.String); err == nil {
+					t.NASStartedAt = &parsedTime
+					break
+				}
+			}
 		}
 
 		transfers = append(transfers, t)
